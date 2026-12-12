@@ -302,6 +302,17 @@ func (s *Store) Put(ctx context.Context, key string, entry cache.Entry) error {
 	return nil
 }
 
+// Delete removes the entry row stored under key. Deleting a key with no
+// row succeeds. It removes only that row. It never touches a blob the
+// payload names.
+func (s *Store) Delete(ctx context.Context, key string) error {
+	_, err := s.db.Writer().ExecContext(ctx, `DELETE FROM `+s.table+` WHERE key = ?`, key)
+	if err != nil {
+		return fmt.Errorf("sqlitestore: delete %s: %w", key, err)
+	}
+	return nil
+}
+
 // SweepConfig configures one Sweep pass. A zero age skips its class, so a
 // caller that passes the resolved fields of its cache Config sweeps exactly
 // what that Config expires.

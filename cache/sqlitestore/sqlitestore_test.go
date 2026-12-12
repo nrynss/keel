@@ -235,6 +235,195 @@ func TestPutReplacesRow(t *testing.T) {
 	}
 }
 
+// TestDeleteRemovesRowAndSurvivesReopen: a deleted row stays gone after the
+// database closes and reopens. A fresh SQL connection sees no row for the
+// key. A second row under another key still reads back.
+func TestDeleteRemovesRowAndSurvivesReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.db")
+
+	firstDB := openDB(t, path)
+	firstStore, err := sqlitestore.Open(t.Context(), sqlitestore.Config{DB: firstDB})
+	if err != nil {
+		t.Fatalf("first Open: %v", err)
+	}
+	if err := firstStore.Put(t.Context(), "key-delete", sampleEntry()); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if err := firstStore.Put(t.Context(), "key-keep", sampleEntry()); err != nil {
+		t.Fatalf("Put second row: %v", err)
+	}
+	if err := firstStore.Delete(t.Context(), "key-delete"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, err := firstStore.Get(t.Context(), "key-delete"); !errors.Is(err, cache.ErrNotFound) {
+		t.Errorf("deleted row still reads: %v, want cache.ErrNotFound", err)
+	}
+	if err := firstDB.Close(); err != nil {
+		t.Fatalf("close the first handle: %v", err)
+	}
+
+	secondStore := openStoreAt(t, path, nil)
+	if _, err := secondStore.Get(t.Context(), "key-delete"); !errors.Is(err, cache.ErrNotFound) {
+		t.Errorf("deleted row reads after reopen: %v, want cache.ErrNotFound", err)
+	}
+	var rows int
+	if err := openFresh(t, path).QueryRow("SELECT COUNT(*) FROM cache_entry WHERE key = ?", "key-delete").Scan(&rows); err != nil {
+		t.Fatalf("count deleted rows through a fresh connection: %v", err)
+	}
+	if rows != 0 {
+		t.Errorf("a fresh connection sees %d rows for the deleted key, want 0", rows)
+	}
+	if _, err := secondStore.Get(t.Context(), "key-keep"); err != nil {
+		t.Errorf("the second row lost its entry: %v", err)
+	}
+}
+
+// TestDeleteAbsentKeySucceeds: deleting a key with no row succeeds, once
+// and again.
+func TestDeleteAbsentKeySucceeds(t *testing.T) {
+	store := openStoreAt(t, filepath.Join(t.TempDir(), "cache.db"), nil)
+	for range 2 {
+		if err := store.Delete(t.Context(), "key-absent"); err != nil {
+			t.Errorf("Delete of an absent key: %v, want nil", err)
+		}
+	}
+	if _, err := store.Get(t.Context(), "key-absent"); !errors.Is(err, cache.ErrNotFound) {
+		t.Errorf("absent key reads %v, want cache.ErrNotFound", err)
+	}
+}
+
+// TestPutAfterDeleteWorks: a key reads back the entry a later Put stores
+// after an earlier Put was deleted.
+func TestPutAfterDeleteWorks(t *testing.T) {
+	store := openStoreAt(t, filepath.Join(t.TempDir(), "cache.db"), nil)
+	ctx := t.Context()
+
+	first := cache.Entry{Payload: []byte("before"), ContentType: "application/json", CreatedAt: base}
+	if err := store.Put(ctx, "key-again", first); err != nil {
+		t.Fatalf("first Put: %v", err)
+	}
+	if err := store.Delete(ctx, "key-again"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	second := cache.Entry{Payload: []byte("after"), ContentType: "application/json", ChargeRef: "charge-13", CreatedAt: base.Add(time.Minute)}
+	if err := store.Put(ctx, "key-again", second); err != nil {
+		t.Fatalf("Put after Delete: %v", err)
+	}
+	got, err := store.Get(ctx, "key-again")
+	if err != nil {
+		t.Fatalf("Get after the second Put: %v", err)
+	}
+	if string(got.Payload) != "after" || got.ChargeRef != "charge-13" {
+		t.Errorf("Get = %+v, want the entry stored after the delete", got)
+	}
+}
+
+// TestDeleteIsIsolatedBetweenNamespaces: identical keys in two namespaces
+// hold two rows. Deleting in one namespace leaves the other row readable.
+func TestDeleteIsIsolatedBetweenNamespaces(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.db")
+	shared := openDB(t, path)
+	ctx := t.Context()
+
+	defaults, err := sqlitestore.Open(ctx, sqlitestore.Config{DB: shared})
+	if err != nil {
+		t.Fatalf("open the default namespace: %v", err)
+	}
+	verdicts, err := sqlitestore.Open(ctx, sqlitestore.Config{DB: shared, Namespace: "verdicts"})
+	if err != nil {
+		t.Fatalf("open a second namespace on the same file: %v", err)
+	}
+	first := cache.Entry{Payload: []byte("first"), ContentType: "application/json", CreatedAt: base}
+	if err := defaults.Put(ctx, "key-level", first); err != nil {
+		t.Fatalf("Put through the default namespace: %v", err)
+	}
+	second := cache.Entry{Payload: []byte("second"), ContentType: "application/json", CreatedAt: base}
+	if err := verdicts.Put(ctx, "key-level", second); err != nil {
+		t.Fatalf("Put through the second namespace: %v", err)
+	}
+
+	if err := defaults.Delete(ctx, "key-level"); err != nil {
+		t.Fatalf("Delete through the default namespace: %v", err)
+	}
+	if _, err := defaults.Get(ctx, "key-level"); !errors.Is(err, cache.ErrNotFound) {
+		t.Errorf("default namespace still reads the deleted key: %v", err)
+	}
+	got, err := verdicts.Get(ctx, "key-level")
+	if err != nil {
+		t.Fatalf("second namespace after the delete: %v", err)
+	}
+	if string(got.Payload) != "second" {
+		t.Errorf("second namespace payload %q, want second", got.Payload)
+	}
+
+	fresh := openFresh(t, path)
+	var rows int
+	if err := fresh.QueryRow("SELECT COUNT(*) FROM cache_entry WHERE key = ?", "key-level").Scan(&rows); err != nil {
+		t.Fatalf("count rows in the default table: %v", err)
+	}
+	if rows != 0 {
+		t.Errorf("default table holds %d rows for the key, want 0", rows)
+	}
+	if err := fresh.QueryRow("SELECT COUNT(*) FROM verdicts_entry WHERE key = ?", "key-level").Scan(&rows); err != nil {
+		t.Fatalf("count rows in the second table: %v", err)
+	}
+	if rows != 1 {
+		t.Errorf("second table holds %d rows for the key, want 1", rows)
+	}
+}
+
+// TestInvalidateThroughCacheSurvivesReopen: the cache invalidation seam
+// reaches this store. An entry invalidated before a reopen makes again
+// after it, instead of reading back as a hit.
+func TestInvalidateThroughCacheSurvivesReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.db")
+	ctx := t.Context()
+
+	var makes atomic.Int64
+	maker := func(ctx context.Context) (cache.Result, error) {
+		n := makes.Add(1)
+		return cache.Result{Payload: []byte(fmt.Sprintf("make-%d", n)), ContentType: "application/json"}, nil
+	}
+	key, err := cache.Key(map[string]string{"input": "aa11"})
+	if err != nil {
+		t.Fatalf("Key: %v", err)
+	}
+
+	firstDB := openDB(t, path)
+	firstStore, err := sqlitestore.Open(ctx, sqlitestore.Config{DB: firstDB})
+	if err != nil {
+		t.Fatalf("first Open: %v", err)
+	}
+	firstCache, err := cache.New(cache.Config{Store: firstStore})
+	if err != nil {
+		t.Fatalf("first cache.New: %v", err)
+	}
+	if _, err := firstCache.GetOrMake(ctx, key, maker); err != nil {
+		t.Fatalf("first GetOrMake: %v", err)
+	}
+	if err := firstCache.Invalidate(ctx, key); err != nil {
+		t.Fatalf("Invalidate: %v", err)
+	}
+	if err := firstDB.Close(); err != nil {
+		t.Fatalf("close the first handle: %v", err)
+	}
+
+	secondCache, err := cache.New(cache.Config{Store: openStoreAt(t, path, nil)})
+	if err != nil {
+		t.Fatalf("second cache.New: %v", err)
+	}
+	res, err := secondCache.GetOrMake(ctx, key, maker)
+	if err != nil {
+		t.Fatalf("GetOrMake after reopen: %v", err)
+	}
+	if string(res.Payload) != "make-2" {
+		t.Errorf("payload %q, want make-2 after the invalidation", res.Payload)
+	}
+	if makes.Load() != 2 {
+		t.Errorf("maker ran %d times, want 2", makes.Load())
+	}
+}
+
 // TestEntriesSurviveCloseAndReopen: the entry a paid make stored survives a
 // close, and the reopened store serves it.
 func TestEntriesSurviveCloseAndReopen(t *testing.T) {

@@ -662,6 +662,17 @@ its key is stored as a refusal and served for `RefusalTTL`, then it reads as
 a miss again. The package never decides permanence itself. Entries expire by
 age, and an expired entry behaves exactly like a miss.
 
+`Invalidate` removes the entry under one key. It waits for calls already in
+progress for that key to finish before it deletes. A write such a call lands
+therefore lands before the delete. It cannot recreate the entry after
+`Invalidate` succeeds. A call in progress can still finish for its current
+waiters. After `Invalidate` succeeds a fresh `GetOrMake` call misses and runs
+its maker again. Deleting a key with no entry succeeds. The boundary holds
+inside one `Cache` instance only. It makes no promise across processes. A
+store with no deletion support makes `Invalidate` return
+`cache.ErrDeleteUnsupported`. `cache/sqlitestore` supports deletion. Its
+`Delete` removes only the entry row.
+
 Eviction rides the mediastore group that holds the blobs. The entry carries
 the blob id its payload names, and `entryIndex.Sweep` deletes the rows whose
 blob a retention sweep dropped. Run that sweep beside the mediastore

@@ -54,6 +54,10 @@ type mapStore struct {
 	rows   map[string]cache.Entry
 	getErr error
 	putErr error
+
+	deleteErr     error
+	deleteEntered chan struct{}
+	deleteRelease chan struct{}
 }
 
 func newMapStore() *mapStore { return &mapStore{rows: map[string]cache.Entry{}} }
@@ -81,6 +85,29 @@ func (m *mapStore) Put(_ context.Context, key string, entry cache.Entry) error {
 	return nil
 }
 
+// Delete removes the row under key. Deleting an absent key succeeds. A
+// configured deleteEntered channel receives one signal per call without
+// blocking. A configured deleteRelease channel holds the call until the
+// test closes it.
+func (m *mapStore) Delete(_ context.Context, key string) error {
+	if m.deleteEntered != nil {
+		select {
+		case m.deleteEntered <- struct{}{}:
+		default:
+		}
+	}
+	if m.deleteRelease != nil {
+		<-m.deleteRelease
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.deleteErr != nil {
+		return m.deleteErr
+	}
+	delete(m.rows, key)
+	return nil
+}
+
 func (m *mapStore) row(key string) (cache.Entry, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -92,6 +119,20 @@ func (m *mapStore) size() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.rows)
+}
+
+// noDeleteStore wraps a mapStore and exposes only Get and Put. It stands
+// in for a store with no deletion support.
+type noDeleteStore struct {
+	inner *mapStore
+}
+
+func (s *noDeleteStore) Get(ctx context.Context, key string) (cache.Entry, error) {
+	return s.inner.Get(ctx, key)
+}
+
+func (s *noDeleteStore) Put(ctx context.Context, key string, entry cache.Entry) error {
+	return s.inner.Put(ctx, key, entry)
 }
 
 // fakeClock is the injected clock the tests advance by hand.
@@ -135,6 +176,35 @@ func callAsync(c *cache.Cache, ctx context.Context, key string, maker cache.Make
 	return ch
 }
 
+// waitForGoroutine blocks until one goroutine stack holds every part. The
+// wait reads goroutine stacks, the one place a parked barrier wait is
+// observable from outside the package. It fails the test after a generous
+// bound instead of hanging.
+func waitForGoroutine(t *testing.T, parts ...string) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		n := runtime.Stack(buf, true)
+		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+			holds := true
+			for _, part := range parts {
+				if !strings.Contains(g, part) {
+					holds = false
+					break
+				}
+			}
+			if holds {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no goroutine reached %v", parts)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // waitForJoiner blocks until some goroutine waits inside a single flight
 // for a make another caller leads. The arrived signal fires before a
 // caller enters GetOrMake, so releasing the leader on it alone let a slow
@@ -143,19 +213,25 @@ func callAsync(c *cache.Cache, ctx context.Context, key string, maker cache.Make
 // the test after a generous bound instead of hanging.
 func waitForJoiner(t *testing.T) {
 	t.Helper()
-	buf := make([]byte, 1<<20)
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		n := runtime.Stack(buf, true)
-		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
-			if strings.Contains(g, "sync.(*WaitGroup).Wait") && strings.Contains(g, "singleflight.(*Group).Do") {
-				return
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("no caller joined the flight")
-		}
-		time.Sleep(time.Millisecond)
+	waitForGoroutine(t, "sync.(*WaitGroup).Wait", "singleflight.(*Group).Do")
+}
+
+// invalidateAsync runs one Invalidate on its own goroutine and reports its
+// error on the returned channel.
+func invalidateAsync(c *cache.Cache, ctx context.Context, key string) <-chan error {
+	ch := make(chan error, 1)
+	go func() {
+		ch <- c.Invalidate(ctx, key)
+	}()
+	return ch
+}
+
+// countingMaker returns a maker that counts its calls. Call number n
+// returns the payload make-n, so a test can tell a fresh make from a hit.
+func countingMaker(makes *atomic.Int64) cache.Maker {
+	return func(ctx context.Context) (cache.Result, error) {
+		n := makes.Add(1)
+		return cache.Result{Payload: []byte(fmt.Sprintf("make-%d", n)), ContentType: "application/json", ChargeRef: "charge-1"}, nil
 	}
 }
 
@@ -808,5 +884,620 @@ func TestGetOrMakeRefusesAnEmptyKeyAndANilMaker(t *testing.T) {
 	}
 	if _, err := c.GetOrMake(t.Context(), "anything", nil); err == nil {
 		t.Error("a nil maker was accepted")
+	}
+}
+
+// TestInvalidateWaitsForInFlightMakeAndDeletesItsLateWrite: an invalidation
+// that starts while a make runs waits for that make. The write the make
+// lands then precedes the delete. A later call misses and makes again.
+func TestInvalidateWaitsForInFlightMakeAndDeletesItsLateWrite(t *testing.T) {
+	store := newMapStore()
+	store.deleteEntered = make(chan struct{}, 1)
+	clk := newClock(base)
+	c, err := cache.New(cache.Config{Store: store, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	key := plainKey(t)
+
+	var makes atomic.Int64
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	maker := func(ctx context.Context) (cache.Result, error) {
+		n := makes.Add(1)
+		once.Do(func() { close(started) })
+		<-release
+		return cache.Result{Payload: []byte(fmt.Sprintf("make-%d", n)), ContentType: "application/json"}, nil
+	}
+
+	first := callAsync(c, t.Context(), key, maker, nil)
+	<-started
+	invDone := invalidateAsync(c, t.Context(), key)
+	waitForGoroutine(t, "cache.(*Cache).acquireWriter")
+	select {
+	case <-store.deleteEntered:
+		t.Fatal("Delete ran while the maker was still blocked")
+	default:
+	}
+	select {
+	case err := <-invDone:
+		t.Fatalf("Invalidate returned %v while the maker was still blocked", err)
+	default:
+	}
+	close(release)
+
+	firstOut := <-first
+	if firstOut.err != nil {
+		t.Fatalf("in flight GetOrMake: %v", firstOut.err)
+	}
+	if string(firstOut.res.Payload) != "make-1" {
+		t.Errorf("in flight payload %q, want make-1", firstOut.res.Payload)
+	}
+	if err := <-invDone; err != nil {
+		t.Fatalf("Invalidate: %v", err)
+	}
+	select {
+	case <-store.deleteEntered:
+	default:
+		t.Error("Invalidate returned without calling Delete")
+	}
+
+	fresh, err := c.GetOrMake(t.Context(), key, maker)
+	if err != nil {
+		t.Fatalf("fresh GetOrMake: %v", err)
+	}
+	if string(fresh.Payload) != "make-2" {
+		t.Errorf("fresh payload %q, want make-2 from a new make", fresh.Payload)
+	}
+	if makes.Load() != 2 {
+		t.Errorf("maker ran %d times, want 2 after the late write lost", makes.Load())
+	}
+}
+
+// TestCallerArrivingDuringInvalidationWaitsAndMissesAfter: a caller that
+// arrives while the delete runs waits behind the writer. It does not read
+// the entry being deleted. It misses after the invalidation succeeds.
+func TestCallerArrivingDuringInvalidationWaitsAndMissesAfter(t *testing.T) {
+	store := newMapStore()
+	store.deleteEntered = make(chan struct{}, 1)
+	store.deleteRelease = make(chan struct{})
+	clk := newClock(base)
+	c, err := cache.New(cache.Config{Store: store, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	key := plainKey(t)
+
+	var makes atomic.Int64
+	maker := countingMaker(&makes)
+	if _, err := c.GetOrMake(t.Context(), key, maker); err != nil {
+		t.Fatalf("seed GetOrMake: %v", err)
+	}
+
+	invDone := invalidateAsync(c, t.Context(), key)
+	<-store.deleteEntered
+	select {
+	case err := <-invDone:
+		t.Fatalf("Invalidate returned %v while Delete was blocked", err)
+	default:
+	}
+
+	second := callAsync(c, t.Context(), key, maker, nil)
+	waitForGoroutine(t, "cache.(*Cache).acquireReader")
+	select {
+	case out := <-second:
+		t.Fatalf("caller during invalidation returned %+v instead of waiting", out)
+	default:
+	}
+	if makes.Load() != 1 {
+		t.Errorf("maker ran %d times during invalidation, want 1", makes.Load())
+	}
+	close(store.deleteRelease)
+
+	if err := <-invDone; err != nil {
+		t.Fatalf("Invalidate: %v", err)
+	}
+	secondOut := <-second
+	if secondOut.err != nil {
+		t.Fatalf("caller during invalidation: %v", secondOut.err)
+	}
+	if string(secondOut.res.Payload) != "make-2" {
+		t.Errorf("payload %q, want make-2 from a fresh make", secondOut.res.Payload)
+	}
+	if makes.Load() != 2 {
+		t.Errorf("maker ran %d times, want 2", makes.Load())
+	}
+}
+
+// TestInvalidateRemovesStoredSuccess: a stored entry reads as a miss after
+// its key is invalidated, so the next caller makes again.
+func TestInvalidateRemovesStoredSuccess(t *testing.T) {
+	store := newMapStore()
+	clk := newClock(base)
+	c, err := cache.New(cache.Config{Store: store, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	key := plainKey(t)
+
+	var makes atomic.Int64
+	maker := countingMaker(&makes)
+	res, err := c.GetOrMake(t.Context(), key, maker)
+	if err != nil || string(res.Payload) != "make-1" {
+		t.Fatalf("seed GetOrMake: %q %v", res.Payload, err)
+	}
+	if err := c.Invalidate(t.Context(), key); err != nil {
+		t.Fatalf("Invalidate: %v", err)
+	}
+	if _, ok := store.row(key); ok {
+		t.Error("the entry is still stored after Invalidate")
+	}
+	res, err = c.GetOrMake(t.Context(), key, maker)
+	if err != nil || string(res.Payload) != "make-2" {
+		t.Errorf("after Invalidate: %q %v, want a fresh make-2", res.Payload, err)
+	}
+	if makes.Load() != 2 {
+		t.Errorf("maker ran %d times, want 2", makes.Load())
+	}
+}
+
+// TestInvalidateRemovesCachedRefusal: a cached refusal reads as a miss
+// after its key is invalidated, so the next caller runs the maker again.
+func TestInvalidateRemovesCachedRefusal(t *testing.T) {
+	store := newMapStore()
+	clk := newClock(base)
+	classifier := func(err error) bool { return errors.Is(err, errNoFace) }
+	c, err := cache.New(cache.Config{Store: store, Classifier: classifier, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	key := plainKey(t)
+
+	var makes atomic.Int64
+	failing := func(ctx context.Context) (cache.Result, error) {
+		makes.Add(1)
+		return cache.Result{}, errNoFace
+	}
+	if _, err := c.GetOrMake(t.Context(), key, failing); !errors.Is(err, errNoFace) {
+		t.Fatalf("first GetOrMake err = %v, want the maker error", err)
+	}
+	if _, err := c.GetOrMake(t.Context(), key, failing); !errors.Is(err, cache.ErrRefused) {
+		t.Fatalf("cached refusal err = %v, want ErrRefused", err)
+	}
+	if makes.Load() != 1 {
+		t.Fatalf("maker ran %d times, want 1 while the refusal is cached", makes.Load())
+	}
+	if err := c.Invalidate(t.Context(), key); err != nil {
+		t.Fatalf("Invalidate: %v", err)
+	}
+	if _, err := c.GetOrMake(t.Context(), key, failing); !errors.Is(err, errNoFace) || errors.Is(err, cache.ErrRefused) {
+		t.Errorf("after Invalidate err = %v, want a fresh maker error", err)
+	}
+	if makes.Load() != 2 {
+		t.Errorf("maker ran %d times, want 2 after the refusal lost", makes.Load())
+	}
+}
+
+// TestInvalidateAbsentKeyAndEmptyKey: deleting a key with no entry succeeds.
+// An empty key is refused before any gate or store work happens.
+func TestInvalidateAbsentKeyAndEmptyKey(t *testing.T) {
+	store := newMapStore()
+	c, err := cache.New(cache.Config{Store: store})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := c.Invalidate(t.Context(), plainKey(t)); err != nil {
+		t.Errorf("Invalidate of an absent key: %v, want nil", err)
+	}
+	if err := c.Invalidate(t.Context(), ""); err == nil {
+		t.Error("an empty key was accepted")
+	} else if err.Error() != "cache: invalidate: key is empty" {
+		t.Errorf("empty key err = %q, want cache: invalidate: key is empty", err)
+	}
+	if store.size() != 0 {
+		t.Errorf("the store holds %d rows, want 0", store.size())
+	}
+}
+
+// TestInvalidateWithNilStoreWaitsForInFlightCall: with no store the writer
+// still waits for a running make. A caller arriving during the wait does
+// not join that flight. It runs a fresh make after the invalidation.
+func TestInvalidateWithNilStoreWaitsForInFlightCall(t *testing.T) {
+	clk := newClock(base)
+	c, err := cache.New(cache.Config{Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	key := plainKey(t)
+
+	var makes atomic.Int64
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	maker := func(ctx context.Context) (cache.Result, error) {
+		n := makes.Add(1)
+		once.Do(func() { close(started) })
+		<-release
+		return cache.Result{Payload: []byte(fmt.Sprintf("make-%d", n)), ContentType: "application/json"}, nil
+	}
+
+	first := callAsync(c, t.Context(), key, maker, nil)
+	<-started
+	invDone := invalidateAsync(c, t.Context(), key)
+	waitForGoroutine(t, "cache.(*Cache).acquireWriter")
+	second := callAsync(c, t.Context(), key, maker, nil)
+	waitForGoroutine(t, "cache.(*Cache).acquireReader")
+	select {
+	case out := <-second:
+		t.Fatalf("caller during invalidation returned %+v instead of waiting", out)
+	default:
+	}
+	close(release)
+
+	firstOut := <-first
+	if firstOut.err != nil || string(firstOut.res.Payload) != "make-1" {
+		t.Fatalf("in flight call: %q %v, want make-1", firstOut.res.Payload, firstOut.err)
+	}
+	if err := <-invDone; err != nil {
+		t.Fatalf("Invalidate with no store: %v", err)
+	}
+	secondOut := <-second
+	if secondOut.err != nil || string(secondOut.res.Payload) != "make-2" {
+		t.Errorf("caller during invalidation: %q %v, want make-2", secondOut.res.Payload, secondOut.err)
+	}
+	if makes.Load() != 2 {
+		t.Errorf("maker ran %d times, want 2", makes.Load())
+	}
+	if err := c.Invalidate(t.Context(), key); err != nil {
+		t.Errorf("Invalidate of an absent key with no store: %v, want nil", err)
+	}
+}
+
+// TestInvalidateRefusesStoreWithoutDelete: a store with no Delete method
+// makes Invalidate return ErrDeleteUnsupported. The entry stays served
+// afterwards, so the refusal released the key behind it.
+func TestInvalidateRefusesStoreWithoutDelete(t *testing.T) {
+	inner := newMapStore()
+	store := &noDeleteStore{inner: inner}
+	clk := newClock(base)
+	c, err := cache.New(cache.Config{Store: store, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	key := plainKey(t)
+
+	var makes atomic.Int64
+	maker := countingMaker(&makes)
+	if _, err := c.GetOrMake(t.Context(), key, maker); err != nil {
+		t.Fatalf("seed GetOrMake: %v", err)
+	}
+	if err := c.Invalidate(t.Context(), key); !errors.Is(err, cache.ErrDeleteUnsupported) {
+		t.Fatalf("Invalidate err = %v, want errors.Is(.., ErrDeleteUnsupported)", err)
+	}
+	res, err := c.GetOrMake(t.Context(), key, maker)
+	if err != nil || string(res.Payload) != "make-1" {
+		t.Errorf("after the refusal: %q %v, want the stored make-1", res.Payload, err)
+	}
+	if makes.Load() != 1 {
+		t.Errorf("maker ran %d times, want 1", makes.Load())
+	}
+}
+
+// TestPreCancelledContextsAreRefusedAtAdmission pins that a context
+// which ended before either admission grants nothing. The maker never
+// runs, no row is deleted, and a nil store still refuses.
+func TestPreCancelledContextsAreRefusedAtAdmission(t *testing.T) {
+	store := newMapStore()
+	clk := newClock(base)
+	c, err := cache.New(cache.Config{Store: store, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	key := plainKey(t)
+	var makes atomic.Int64
+	if _, err := c.GetOrMake(t.Context(), key, countingMaker(&makes)); err != nil {
+		t.Fatalf("seed GetOrMake: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := c.Invalidate(ctx, key); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-cancelled Invalidate err = %v, want context.Canceled", err)
+	}
+	if _, ok := store.row(key); !ok {
+		t.Fatal("pre-cancelled Invalidate deleted the row")
+	}
+	res, err := c.GetOrMake(ctx, key, countingMaker(&makes))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-cancelled GetOrMake err = %v, want context.Canceled", err)
+	}
+	if res.Payload != nil {
+		t.Fatalf("pre-cancelled GetOrMake payload = %q, want none", res.Payload)
+	}
+	if makes.Load() != 1 {
+		t.Fatalf("maker ran %d times, want only the seed make", makes.Load())
+	}
+
+	nilCache, err := cache.New(cache.Config{Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New nil store: %v", err)
+	}
+	if err := nilCache.Invalidate(ctx, key); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-cancelled nil-store Invalidate err = %v, want context.Canceled", err)
+	}
+}
+
+// TestInvalidateUnsupportedReturnsBeforeWaiting pins that the capability
+// check runs before the writer wait. A blocked maker cannot stall an
+// Invalidate the store would refuse anyway, and new readers behind the
+// doomed call are not held up by it.
+func TestInvalidateUnsupportedReturnsBeforeWaiting(t *testing.T) {
+	store := &noDeleteStore{inner: newMapStore()}
+	clk := newClock(base)
+	c, err := cache.New(cache.Config{Store: store, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	key := plainKey(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.GetOrMake(t.Context(), key, func(context.Context) (cache.Result, error) {
+			close(started)
+			<-release
+			return cache.Result{Payload: []byte("late"), ContentType: "text/plain"}, nil
+		})
+		done <- err
+	}()
+	<-started
+	invDone := make(chan error, 1)
+	go func() { invDone <- c.Invalidate(t.Context(), key) }()
+	select {
+	case err := <-invDone:
+		if !errors.Is(err, cache.ErrDeleteUnsupported) {
+			t.Fatalf("Invalidate err = %v, want ErrDeleteUnsupported", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Invalidate waited behind the blocked maker")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("blocked GetOrMake: %v", err)
+	}
+}
+
+// TestInvalidateDeleteFailureKeepsEntryAndReleasesKey: a failing Delete
+// returns its error and frees the key. The entry is still served after it.
+// A later invalidation succeeds and the next caller makes again.
+func TestInvalidateDeleteFailureKeepsEntryAndReleasesKey(t *testing.T) {
+	store := newMapStore()
+	clk := newClock(base)
+	c, err := cache.New(cache.Config{Store: store, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	key := plainKey(t)
+
+	var makes atomic.Int64
+	maker := countingMaker(&makes)
+	if _, err := c.GetOrMake(t.Context(), key, maker); err != nil {
+		t.Fatalf("seed GetOrMake: %v", err)
+	}
+
+	boom := errors.New("delete failed")
+	store.deleteErr = boom
+	if err := c.Invalidate(t.Context(), key); !errors.Is(err, boom) {
+		t.Fatalf("Invalidate err = %v, want the delete fault", err)
+	}
+	store.deleteErr = nil
+	res, err := c.GetOrMake(t.Context(), key, maker)
+	if err != nil || string(res.Payload) != "make-1" {
+		t.Fatalf("after the failed delete: %q %v, want the stored make-1", res.Payload, err)
+	}
+	if makes.Load() != 1 {
+		t.Errorf("maker ran %d times, want 1", makes.Load())
+	}
+	if err := c.Invalidate(t.Context(), key); err != nil {
+		t.Fatalf("Invalidate after the fault heals: %v", err)
+	}
+	res, err = c.GetOrMake(t.Context(), key, maker)
+	if err != nil || string(res.Payload) != "make-2" {
+		t.Errorf("after the healed invalidation: %q %v, want make-2", res.Payload, err)
+	}
+}
+
+// TestInvalidateCancelledWhileMakerRuns: a cancelled invalidation withdraws
+// without deleting. The running make finishes for its caller and its write
+// stands. A later invalidation succeeds and the next caller makes again.
+func TestInvalidateCancelledWhileMakerRuns(t *testing.T) {
+	store := newMapStore()
+	clk := newClock(base)
+	c, err := cache.New(cache.Config{Store: store, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	key := plainKey(t)
+
+	var makes atomic.Int64
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	maker := func(ctx context.Context) (cache.Result, error) {
+		n := makes.Add(1)
+		once.Do(func() { close(started) })
+		<-release
+		return cache.Result{Payload: []byte(fmt.Sprintf("make-%d", n)), ContentType: "application/json"}, nil
+	}
+
+	first := callAsync(c, t.Context(), key, maker, nil)
+	<-started
+	ctx, cancel := context.WithCancel(t.Context())
+	invDone := invalidateAsync(c, ctx, key)
+	waitForGoroutine(t, "cache.(*Cache).acquireWriter")
+	cancel()
+	if err := <-invDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled Invalidate err = %v, want context.Canceled", err)
+	}
+	close(release)
+
+	firstOut := <-first
+	if firstOut.err != nil || string(firstOut.res.Payload) != "make-1" {
+		t.Fatalf("in flight call: %q %v, want make-1", firstOut.res.Payload, firstOut.err)
+	}
+	res, err := c.GetOrMake(t.Context(), key, maker)
+	if err != nil || string(res.Payload) != "make-1" {
+		t.Fatalf("hit after the cancelled invalidation: %q %v, want make-1", res.Payload, err)
+	}
+	if makes.Load() != 1 {
+		t.Errorf("maker ran %d times, want 1 while the late write stands", makes.Load())
+	}
+	if err := c.Invalidate(t.Context(), key); err != nil {
+		t.Fatalf("later Invalidate: %v", err)
+	}
+	res, err = c.GetOrMake(t.Context(), key, maker)
+	if err != nil || string(res.Payload) != "make-2" {
+		t.Errorf("after the later invalidation: %q %v, want make-2", res.Payload, err)
+	}
+}
+
+// TestReaderCancelledWhileInvalidationHoldsKey: a reader whose context ends
+// while the writer holds the key returns that error. It runs no make. The
+// key still works after the invalidation completes.
+func TestReaderCancelledWhileInvalidationHoldsKey(t *testing.T) {
+	store := newMapStore()
+	store.deleteEntered = make(chan struct{}, 1)
+	store.deleteRelease = make(chan struct{})
+	clk := newClock(base)
+	c, err := cache.New(cache.Config{Store: store, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	key := plainKey(t)
+
+	var makes atomic.Int64
+	maker := countingMaker(&makes)
+	if _, err := c.GetOrMake(t.Context(), key, maker); err != nil {
+		t.Fatalf("seed GetOrMake: %v", err)
+	}
+	invDone := invalidateAsync(c, t.Context(), key)
+	<-store.deleteEntered
+
+	ctx, cancel := context.WithCancel(t.Context())
+	reader := callAsync(c, ctx, key, maker, nil)
+	waitForGoroutine(t, "cache.(*Cache).acquireReader")
+	cancel()
+	out := <-reader
+	if !errors.Is(out.err, context.Canceled) {
+		t.Fatalf("cancelled reader err = %v, want context.Canceled", out.err)
+	}
+	if makes.Load() != 1 {
+		t.Errorf("maker ran %d times, want 1", makes.Load())
+	}
+	close(store.deleteRelease)
+	if err := <-invDone; err != nil {
+		t.Fatalf("Invalidate: %v", err)
+	}
+	res, err := c.GetOrMake(t.Context(), key, maker)
+	if err != nil || string(res.Payload) != "make-2" {
+		t.Errorf("after invalidation: %q %v, want make-2", res.Payload, err)
+	}
+}
+
+// TestUnrelatedKeyProgressesWhileOneKeyInvalidates: a blocked make and a
+// waiting invalidation for one key never stall another key. Each key keeps
+// its own outcome after the first key settles.
+func TestUnrelatedKeyProgressesWhileOneKeyInvalidates(t *testing.T) {
+	store := newMapStore()
+	clk := newClock(base)
+	c, err := cache.New(cache.Config{Store: store, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	key := plainKey(t)
+	other := mustKey(t, shape{Provider: "speech", Model: "voice-1", Inputs: []string{"bb22"}})
+
+	var makes atomic.Int64
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	maker := func(ctx context.Context) (cache.Result, error) {
+		n := makes.Add(1)
+		once.Do(func() { close(started) })
+		<-release
+		return cache.Result{Payload: []byte(fmt.Sprintf("make-%d", n)), ContentType: "application/json"}, nil
+	}
+	first := callAsync(c, t.Context(), key, maker, nil)
+	<-started
+	invDone := invalidateAsync(c, t.Context(), key)
+	waitForGoroutine(t, "cache.(*Cache).acquireWriter")
+
+	var otherMakes atomic.Int64
+	otherMaker := countingMaker(&otherMakes)
+	res, err := c.GetOrMake(t.Context(), other, otherMaker)
+	if err != nil || string(res.Payload) != "make-1" {
+		t.Fatalf("unrelated key: %q %v, want make-1 while the first make is blocked", res.Payload, err)
+	}
+	select {
+	case out := <-first:
+		t.Fatalf("blocked call returned early with %+v", out)
+	default:
+	}
+	close(release)
+
+	firstOut := <-first
+	if firstOut.err != nil || string(firstOut.res.Payload) != "make-1" {
+		t.Fatalf("blocked call: %q %v, want make-1", firstOut.res.Payload, firstOut.err)
+	}
+	if err := <-invDone; err != nil {
+		t.Fatalf("Invalidate: %v", err)
+	}
+	res, err = c.GetOrMake(t.Context(), key, maker)
+	if err != nil || string(res.Payload) != "make-2" {
+		t.Errorf("invalidated key: %q %v, want make-2", res.Payload, err)
+	}
+	res, err = c.GetOrMake(t.Context(), other, otherMaker)
+	if err != nil || string(res.Payload) != "make-1" {
+		t.Errorf("unrelated key after: %q %v, want the stored make-1", res.Payload, err)
+	}
+	if otherMakes.Load() != 1 {
+		t.Errorf("unrelated maker ran %d times, want 1", otherMakes.Load())
+	}
+}
+
+// TestConcurrentInvalidatesOfOneKeyBothSucceed: two invalidations for one
+// key run one after the other. Neither deadlocks and neither claims a
+// fault. The entry is gone when both return.
+func TestConcurrentInvalidatesOfOneKeyBothSucceed(t *testing.T) {
+	store := newMapStore()
+	store.deleteEntered = make(chan struct{}, 1)
+	store.deleteRelease = make(chan struct{})
+	clk := newClock(base)
+	c, err := cache.New(cache.Config{Store: store, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	key := plainKey(t)
+
+	var makes atomic.Int64
+	maker := countingMaker(&makes)
+	if _, err := c.GetOrMake(t.Context(), key, maker); err != nil {
+		t.Fatalf("seed GetOrMake: %v", err)
+	}
+	first := invalidateAsync(c, t.Context(), key)
+	<-store.deleteEntered
+	second := invalidateAsync(c, t.Context(), key)
+	waitForGoroutine(t, "cache.(*Cache).acquireWriter")
+	close(store.deleteRelease)
+
+	if err := <-first; err != nil {
+		t.Errorf("first Invalidate: %v, want nil", err)
+	}
+	if err := <-second; err != nil {
+		t.Errorf("second Invalidate: %v, want nil", err)
+	}
+	res, err := c.GetOrMake(t.Context(), key, maker)
+	if err != nil || string(res.Payload) != "make-2" {
+		t.Errorf("after both invalidations: %q %v, want make-2", res.Payload, err)
 	}
 }
