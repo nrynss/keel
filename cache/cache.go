@@ -387,6 +387,16 @@ func (c *Cache) Invalidate(ctx context.Context, key string) error {
 	if key == "" {
 		return errors.New("cache: invalidate: key is empty")
 	}
+	// The capability check runs before any wait. A store that cannot
+	// delete fails at once instead of stalling behind a blocked maker.
+	var d deleter
+	if c.store != nil {
+		var ok bool
+		d, ok = c.store.(deleter)
+		if !ok {
+			return fmt.Errorf("cache: invalidate %s: %w", key, ErrDeleteUnsupported)
+		}
+	}
 	gate, err := c.acquireWriter(ctx, key)
 	if err != nil {
 		return err
@@ -394,10 +404,6 @@ func (c *Cache) Invalidate(ctx context.Context, key string) error {
 	defer c.releaseWriter(key, gate)
 	if c.store == nil {
 		return nil
-	}
-	d, ok := c.store.(deleter)
-	if !ok {
-		return fmt.Errorf("cache: invalidate %s: %w", key, ErrDeleteUnsupported)
 	}
 	if err := d.Delete(ctx, key); err != nil {
 		return fmt.Errorf("cache: invalidate %s: %w", key, err)
@@ -439,10 +445,18 @@ func (c *Cache) releaseGate(key string, gate *keyGate) {
 // writer waits or holds for the key. A caller whose context ends while it
 // waits returns that error and holds nothing.
 func (c *Cache) acquireReader(ctx context.Context, key string) (*keyGate, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	gate := c.gateFor(key)
 	for {
 		gate.mu.Lock()
 		if !gate.writerHolding && gate.writersWaiting == 0 {
+			if err := ctx.Err(); err != nil {
+				gate.mu.Unlock()
+				c.releaseGate(key, gate)
+				return nil, err
+			}
 			gate.active++
 			gate.mu.Unlock()
 			return gate, nil
@@ -474,6 +488,9 @@ func (c *Cache) releaseReader(key string, gate *keyGate) {
 // while it waits withdraws the declaration, wakes the gate, and returns
 // that error without claiming success.
 func (c *Cache) acquireWriter(ctx context.Context, key string) (*keyGate, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	gate := c.gateFor(key)
 	gate.mu.Lock()
 	gate.writersWaiting++
@@ -491,6 +508,13 @@ func (c *Cache) acquireWriter(ctx context.Context, key string) (*keyGate, error)
 		case <-changed:
 		}
 		gate.mu.Lock()
+	}
+	if err := ctx.Err(); err != nil {
+		gate.writersWaiting--
+		gate.broadcastLocked()
+		gate.mu.Unlock()
+		c.releaseGate(key, gate)
+		return nil, err
 	}
 	gate.writersWaiting--
 	gate.writerHolding = true
