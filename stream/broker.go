@@ -10,10 +10,34 @@
 // Last-Event-ID header and, when that id is still in the ring, writes
 // every later event before joining the live subscription. The ring is
 // best-effort memory, not a durable log. A subscriber whose id has fallen
-// out of the ring is a fresh subscriber, and a consumer that cannot
-// tolerate a miss reads the authoritative state on reconnect. Comment
-// frames are never stored, so a ping never replays and never moves the
-// cursor.
+// out of the ring is a fresh subscriber. A consumer that cannot tolerate
+// a miss reads the authoritative state on reconnect. Comment frames are
+// never stored, so a ping never replays and never moves the cursor.
+//
+// ServeTopic treats a cursor it cannot find as a fresh subscription.
+// That rule covers a missing header and a zero cursor. It also covers
+// an evicted cursor and a cursor ahead of every id this process has
+// issued. No error reaches the client in any of those cases. A cursor
+// equal to the retained terminal ends the response. The client already
+// holds that final frame.
+//
+// A new process starts its ids again at one. A cursor from an earlier
+// process can therefore match an unrelated event in the new ring. Ring
+// membership proves continuity only inside one process. It cannot prove
+// continuity across a restart.
+//
+// ServeTopicSnapshot ignores Last-Event-ID. It writes one reset frame
+// with id 0 before it follows the live subscription. The handler
+// subscribes before it writes headers or any frame. An event published
+// during that setup therefore buffers on the subscription. The reset
+// frame is not stored in the ring. It consumes no broker sequence
+// number. A retained terminal event follows the reset frame.
+//
+// A client that opens ServeTopicSnapshot fetches one authoritative
+// snapshot. It keeps buffering live events while it reads that
+// snapshot. It applies a live change only when its revision beats the
+// snapshot revision. The id 0 frame clears the transport cursor. It
+// must not trigger a second fetch.
 package stream
 
 import (
