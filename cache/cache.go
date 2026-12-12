@@ -14,6 +14,13 @@
 // once. The flight is the in-process primitive, and it holds no lock across
 // processes.
 //
+// Invalidate removes the entry under one key and waits for calls already
+// in progress for that key to finish before it deletes. A write such a
+// call lands therefore lands before the delete. It cannot recreate the
+// entry after Invalidate succeeds. The boundary holds inside one Cache
+// instance only. A caller that needs a stronger boundary owns revocation
+// and key inventory. It also owns any coordination across processes.
+//
 // A failed make is never cached. A make failure the caller's classifier
 // marks permanent for the key is stored as a refusal for a short time and
 // expires back to a miss. The package never decides permanence itself.
@@ -53,6 +60,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/singleflight"
@@ -72,6 +80,11 @@ var ErrInvalidConfig = errors.New("cache: invalid config")
 // a caller matches this sentinel and reads the message, and never a
 // sentinel the maker returned.
 var ErrRefused = errors.New("cache: refused")
+
+// ErrDeleteUnsupported is returned by Invalidate when the configured store
+// does not support deletion. A store without a Delete method cannot honour
+// the delete, so Invalidate refuses instead of claiming success.
+var ErrDeleteUnsupported = errors.New("cache: store does not support deletion")
 
 // DefaultMaxAge is the entry age a Config means when MaxAge is zero. A
 // week suits a verdict whose sources change slowly, and a generation whose
@@ -209,6 +222,42 @@ type Cache struct {
 	// at a time, and every caller that arrives while it runs receives
 	// its outcome.
 	flights singleflight.Group
+
+	// mu guards keys and the reference count of each gate in it.
+	mu sync.Mutex
+
+	// keys holds one admission gate per key that has a call or an
+	// invalidation in progress. A gate leaves the map when its last
+	// holder releases it.
+	keys map[string]*keyGate
+}
+
+// deleter is the optional deletion capability a Store may add. The SQL
+// store implements it. A store without it makes Invalidate refuse with
+// ErrDeleteUnsupported.
+type deleter interface {
+	Delete(ctx context.Context, key string) error
+}
+
+// keyGate admits readers and writers for one key. Readers are GetOrMake
+// calls in progress. A writer is one Invalidate call. A writer waits for
+// every active reader to finish. A reader that arrives while a writer
+// waits or holds waits in turn. Changes close and replace changed, so
+// waiters wake and recheck the gate state.
+type keyGate struct {
+	mu             sync.Mutex
+	changed        chan struct{}
+	active         int
+	writersWaiting int
+	writerHolding  bool
+	refs           int
+}
+
+// broadcastLocked wakes every waiter on the gate. The caller must hold
+// gate.mu. Closing changed and replacing it sends each waiter to recheck.
+func (g *keyGate) broadcastLocked() {
+	close(g.changed)
+	g.changed = make(chan struct{})
 }
 
 // New resolves cfg and returns the Cache. A negative age is refused. Every
@@ -243,6 +292,7 @@ func New(cfg Config) (*Cache, error) {
 		classify:   cfg.Classifier,
 		now:        now,
 		log:        log,
+		keys:       make(map[string]*keyGate),
 	}, nil
 }
 
@@ -286,6 +336,13 @@ func Key(v any) (string, error) {
 // The first caller's context bounds the maker, so a caller that joins a
 // running make shares its fate. Pass a context that outlives the request
 // when the make must survive it.
+//
+// A call already in progress can finish for its current waiters while
+// Invalidate for the same key waits. The write this call lands then
+// precedes the delete Invalidate performs. After Invalidate succeeds a
+// fresh call misses and runs its maker again. A maker must not call
+// Invalidate for its own key from inside the make. That call would wait
+// for the make itself to finish.
 func (c *Cache) GetOrMake(ctx context.Context, key string, maker Maker) (Result, error) {
 	if maker == nil {
 		return Result{}, errors.New("cache: get or make: maker is nil")
@@ -293,6 +350,11 @@ func (c *Cache) GetOrMake(ctx context.Context, key string, maker Maker) (Result,
 	if key == "" {
 		return Result{}, errors.New("cache: get or make: key is empty")
 	}
+	gate, err := c.acquireReader(ctx, key)
+	if err != nil {
+		return Result{}, err
+	}
+	defer c.releaseReader(key, gate)
 	outcome, err, _ := c.flights.Do(key, func() (any, error) {
 		return c.load(ctx, key, maker)
 	})
@@ -306,6 +368,144 @@ func (c *Cache) GetOrMake(ctx context.Context, key string, maker Maker) (Result,
 	// caller receives a copy it owns.
 	res.Payload = bytes.Clone(res.Payload)
 	return res, err
+}
+
+// Invalidate removes the entry stored under key. It waits for GetOrMake
+// calls already in progress for that key to finish before it deletes. A
+// write such a call lands therefore lands before the delete. It cannot
+// recreate the entry after Invalidate succeeds. A call already in
+// progress can still finish for its current waiters with the outcome it
+// produced. After Invalidate succeeds a fresh GetOrMake call misses and
+// runs its maker again. Deleting a key with no entry succeeds.
+//
+// With no store Invalidate still waits for calls in progress and returns
+// nil. A store that does not support deletion makes Invalidate return an
+// error matching ErrDeleteUnsupported. An empty key is refused. A maker
+// must not synchronously call Invalidate for its own key. That call would
+// wait for the make itself to finish.
+func (c *Cache) Invalidate(ctx context.Context, key string) error {
+	if key == "" {
+		return errors.New("cache: invalidate: key is empty")
+	}
+	gate, err := c.acquireWriter(ctx, key)
+	if err != nil {
+		return err
+	}
+	defer c.releaseWriter(key, gate)
+	if c.store == nil {
+		return nil
+	}
+	d, ok := c.store.(deleter)
+	if !ok {
+		return fmt.Errorf("cache: invalidate %s: %w", key, ErrDeleteUnsupported)
+	}
+	if err := d.Delete(ctx, key); err != nil {
+		return fmt.Errorf("cache: invalidate %s: %w", key, err)
+	}
+	return nil
+}
+
+// gateFor hands out the gate for key and counts the handout. The caller
+// releases the handout with releaseGate once it stops touching the gate.
+// The map is also built here when it is nil. New seeds the map on the
+// ordinary path.
+func (c *Cache) gateFor(key string) *keyGate {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.keys == nil {
+		c.keys = make(map[string]*keyGate)
+	}
+	gate, ok := c.keys[key]
+	if !ok {
+		gate = &keyGate{changed: make(chan struct{})}
+		c.keys[key] = gate
+	}
+	gate.refs++
+	return gate
+}
+
+// releaseGate drops one handout of gate. The last holder removes the gate
+// from the map, so keys with no call in progress leave no state behind.
+func (c *Cache) releaseGate(key string, gate *keyGate) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	gate.refs--
+	if gate.refs == 0 {
+		delete(c.keys, key)
+	}
+}
+
+// acquireReader admits one GetOrMake call for key. It blocks while a
+// writer waits or holds for the key. A caller whose context ends while it
+// waits returns that error and holds nothing.
+func (c *Cache) acquireReader(ctx context.Context, key string) (*keyGate, error) {
+	gate := c.gateFor(key)
+	for {
+		gate.mu.Lock()
+		if !gate.writerHolding && gate.writersWaiting == 0 {
+			gate.active++
+			gate.mu.Unlock()
+			return gate, nil
+		}
+		changed := gate.changed
+		gate.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			c.releaseGate(key, gate)
+			return nil, ctx.Err()
+		case <-changed:
+		}
+	}
+}
+
+// releaseReader ends one reader admission for key. It wakes a waiting
+// writer, which rechecks the gate and proceeds once the last reader goes.
+func (c *Cache) releaseReader(key string, gate *keyGate) {
+	gate.mu.Lock()
+	gate.active--
+	gate.broadcastLocked()
+	gate.mu.Unlock()
+	c.releaseGate(key, gate)
+}
+
+// acquireWriter admits one Invalidate call for key. It declares the writer
+// first, so new readers wait behind it. It then waits until no reader is
+// active and no other writer holds the key. A caller whose context ends
+// while it waits withdraws the declaration, wakes the gate, and returns
+// that error without claiming success.
+func (c *Cache) acquireWriter(ctx context.Context, key string) (*keyGate, error) {
+	gate := c.gateFor(key)
+	gate.mu.Lock()
+	gate.writersWaiting++
+	for gate.writerHolding || gate.active > 0 {
+		changed := gate.changed
+		gate.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			gate.mu.Lock()
+			gate.writersWaiting--
+			gate.broadcastLocked()
+			gate.mu.Unlock()
+			c.releaseGate(key, gate)
+			return nil, ctx.Err()
+		case <-changed:
+		}
+		gate.mu.Lock()
+	}
+	gate.writersWaiting--
+	gate.writerHolding = true
+	gate.mu.Unlock()
+	return gate, nil
+}
+
+// releaseWriter ends one writer admission for key. It wakes waiting
+// readers and writers, which recheck the gate under its lock.
+func (c *Cache) releaseWriter(key string, gate *keyGate) {
+	gate.mu.Lock()
+	gate.writerHolding = false
+	gate.broadcastLocked()
+	gate.mu.Unlock()
+	c.releaseGate(key, gate)
 }
 
 // load is the one make per key the flight runs. It serves a live entry, and
