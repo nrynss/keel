@@ -48,8 +48,14 @@ var ErrUnsupported = errors.New("sandcovery: unsupported")
 // ErrRateLimited reports a 429 answer from the service.
 var ErrRateLimited = errors.New("sandcovery: rate limited")
 
-// ErrUnavailable reports a 503 answer outside a create.
+// ErrUnavailable reports a 503 answer from the service.
 var ErrUnavailable = errors.New("sandcovery: unavailable")
+
+// ErrInsufficientCredit reports a 402 answer naming insufficient credit.
+var ErrInsufficientCredit = errors.New("sandcovery: insufficient credit")
+
+// ErrSpendLimitReached reports a 402 answer naming a reached spend limit.
+var ErrSpendLimitReached = errors.New("sandcovery: spend limit reached")
 
 // ErrProvider reports a 502 answer or a malformed service answer.
 var ErrProvider = errors.New("sandcovery: provider error")
@@ -82,8 +88,9 @@ type Config struct {
 
 	// HTTPClient sends the requests.
 	// Nil means a fresh client with no timeout.
-	// That fresh client refuses redirects by returning the last response.
-	// This package uses a supplied client as it stands.
+	// Redirects are always refused by returning the last response.
+	// A supplied client is copied for that one change, so its transport,
+	// jar, and timeout stand while redirect policy does not.
 	HTTPClient *http.Client
 
 	// Slug names the sandbox shape to create.
@@ -140,11 +147,13 @@ func New(cfg Config) (*Provider, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+		client = &http.Client{}
+	} else {
+		copied := *client
+		client = &copied
+	}
+	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 	return &Provider{
 		apiKey:  strings.TrimSpace(cfg.APIKey),
@@ -263,6 +272,7 @@ func (p *Provider) Create(ctx context.Context, spec sandbox.CreateSpec) (string,
 // Destroyed and failed statuses report no sandbox with a nil error.
 // The record may still answer after those statuses, but nothing can run there and nothing needs destroying.
 // An unknown status reports true, so destroy stays conservative.
+// A response naming a different sandbox is a provider error.
 // A 404 answer wraps sandbox.ErrNotFound.
 func (p *Provider) Inspect(ctx context.Context, id string) (bool, error) {
 	if err := p.ready("inspect"); err != nil {
@@ -290,6 +300,9 @@ func (p *Provider) Inspect(ctx context.Context, id string) (bool, error) {
 	var out sandboxResponse
 	if err := readJSONBody(resp.Body, &out); err != nil {
 		return false, fmt.Errorf("sandcovery: inspect: %w: decode response: %w", ErrProvider, err)
+	}
+	if out.ID != id {
+		return false, fmt.Errorf("sandcovery: inspect: %w: response names a different sandbox", ErrProvider)
 	}
 	switch out.Status {
 	case "destroyed", "failed":
@@ -505,6 +518,10 @@ func (p *Provider) execStream(ctx context.Context, id, command string, cwd *stri
 		return 0, fmt.Errorf("sandcovery: exec: %w: %w", ErrOutcomeUnknown, err)
 	}
 	defer resp.Body.Close() // best effort, the stream ends on every return path here
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		statusErr := p.statusError("exec", resp)
+		return 0, fmt.Errorf("sandcovery: exec: %w: %w", ErrOutcomeUnknown, statusErr)
+	}
 	if !isSuccess(resp.StatusCode) {
 		return 0, p.statusError("exec", resp)
 	}
@@ -602,7 +619,7 @@ func (p *Provider) dispatchExecEvent(dataLines []string, stdout, stderr io.Write
 		message := truncateText(p.scrub(event.Message), 512)
 		return 0, false, fmt.Errorf("sandcovery: exec: %w: provider %q message %q", ErrProvider, provider, message)
 	default:
-		kind := truncateText(event.Type, 64)
+		kind := truncateText(p.scrub(event.Type), 64)
 		return 0, false, fmt.Errorf("sandcovery: exec: %w: unknown event type %q", ErrOutcomeUnknown, kind)
 	}
 }
@@ -639,6 +656,11 @@ func (p *Provider) statusError(op string, resp *http.Response) error {
 // sentinelForStatus names the sentinel one status or code maps to.
 func sentinelForStatus(status int, code string) error {
 	switch status {
+	case http.StatusPaymentRequired:
+		if code == "spend_limit_reached" {
+			return ErrSpendLimitReached
+		}
+		return ErrInsufficientCredit
 	case http.StatusBadRequest:
 		return sandbox.ErrInvalid
 	case http.StatusUnauthorized:
@@ -661,6 +683,10 @@ func sentinelForStatus(status int, code string) error {
 		return ErrUnavailable
 	}
 	switch code {
+	case "insufficient_credit":
+		return ErrInsufficientCredit
+	case "spend_limit_reached":
+		return ErrSpendLimitReached
 	case "invalid_request":
 		return sandbox.ErrInvalid
 	case "unauthorized":

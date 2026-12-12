@@ -1097,6 +1097,110 @@ func TestExecContextCancelMidStream(t *testing.T) {
 	}
 }
 
+func TestCreatePaymentRequiredSentinels(t *testing.T) {
+	cases := []struct {
+		code string
+		want error
+	}{
+		{code: "insufficient_credit", want: sandcovery.ErrInsufficientCredit},
+		{code: "spend_limit_reached", want: sandcovery.ErrSpendLimitReached},
+	}
+	for _, tc := range cases {
+		t.Run(tc.code, func(t *testing.T) {
+			srv, log := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+				writeAPIError(w, http.StatusPaymentRequired, tc.code, "pay up")
+			})
+			provider := providerFor(t, srv)
+			_, err := provider.Create(context.Background(), sandbox.CreateSpec{})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+			if log.count() != 1 {
+				t.Fatalf("requests = %d, want exactly one", log.count())
+			}
+		})
+	}
+}
+
+func TestSuppliedClientRefusesRedirect(t *testing.T) {
+	srv, log := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/sandboxes" {
+			http.Redirect(w, r, "/api/v1/elsewhere", http.StatusTemporaryRedirect)
+			return
+		}
+		writeSandbox(w, http.StatusCreated, "sbx_elsewhere", "creating")
+	})
+	provider := mustNew(t, sandcovery.Config{
+		APIKey:     testAPIKey,
+		BaseURL:    srv.URL + "/api/v1",
+		HTTPClient: &http.Client{},
+	})
+	_, err := provider.Create(context.Background(), sandbox.CreateSpec{})
+	if err == nil {
+		t.Fatal("Create followed a redirect from a supplied client")
+	}
+	if !strings.Contains(err.Error(), "status 307") {
+		t.Fatalf("err = %q, want the 307 status named", err)
+	}
+	if log.count() != 1 {
+		t.Fatalf("requests = %d, want only the refused redirect request", log.count())
+	}
+}
+
+func TestInspectRejectsOtherSandboxID(t *testing.T) {
+	srv, _ := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		writeSandbox(w, http.StatusOK, "sbx_other", "destroyed")
+	})
+	provider := providerFor(t, srv)
+	exists, err := provider.Inspect(context.Background(), "sbx_one")
+	if exists {
+		t.Fatal("exists = true for a response naming another sandbox")
+	}
+	if !errors.Is(err, sandcovery.ErrProvider) {
+		t.Fatalf("err = %v, want ErrProvider", err)
+	}
+}
+
+func TestExecUnavailableIsOutcomeUnknown(t *testing.T) {
+	srv, log := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		writeAPIError(w, http.StatusServiceUnavailable, "unavailable", "cut off")
+	})
+	provider := providerFor(t, srv)
+	var stdout, stderr bytes.Buffer
+	_, err := provider.Exec(context.Background(), "sbx_one", sandbox.ExecRequest{Argv: []string{"tool"}}, &stdout, &stderr)
+	if !errors.Is(err, sandcovery.ErrOutcomeUnknown) {
+		t.Fatalf("err = %v, want ErrOutcomeUnknown", err)
+	}
+	if !errors.Is(err, sandcovery.ErrUnavailable) {
+		t.Fatalf("err = %v, want ErrUnavailable beside it", err)
+	}
+	if log.count() != 1 {
+		t.Fatalf("requests = %d, want exactly one", log.count())
+	}
+}
+
+func TestExecUnknownEventTypeScrubsKey(t *testing.T) {
+	canaryKey := "CANARY-KEY-9f27d1"
+	srv, _ := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		transport := w.(http.Flusher)
+		_, _ = io.WriteString(w, sseEvent(`{"type":"`+canaryKey+`","data":"x"}`))
+		transport.Flush()
+	})
+	provider := mustNew(t, sandcovery.Config{APIKey: canaryKey, BaseURL: srv.URL + "/api/v1"})
+	var stdout, stderr bytes.Buffer
+	_, err := provider.Exec(context.Background(), "sbx_one", sandbox.ExecRequest{Argv: []string{"tool"}}, &stdout, &stderr)
+	if err == nil {
+		t.Fatal("Exec succeeded against an unknown event type")
+	}
+	if strings.Contains(err.Error(), canaryKey) {
+		t.Fatalf("err leaks the API key: %q", err)
+	}
+	if !errors.Is(err, sandcovery.ErrOutcomeUnknown) {
+		t.Fatalf("err = %v, want ErrOutcomeUnknown", err)
+	}
+}
+
 func TestSecretHygiene(t *testing.T) {
 	const canaryKey = "CANARY-KEY-9f27d1"
 	canaryBytes := []byte("CANARY-FILE-BYTES-51ab")
