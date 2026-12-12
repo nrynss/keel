@@ -3,6 +3,7 @@ package stream
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -371,6 +372,29 @@ func serveRequest(t *testing.T, b *Broker, topic string, clientTimeout time.Dura
 	return srv, resp
 }
 
+// serveSnapshotRequest is serveRequest for ServeTopicSnapshot, so a
+// test can send Last-Event-ID and confirm the handler ignores it.
+func serveSnapshotRequest(t *testing.T, b *Broker, topic string, clientTimeout time.Duration, headers map[string]string) (*httptest.Server, *http.Response) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b.ServeTopicSnapshot(w, r, topic)
+	}))
+	t.Cleanup(srv.Close)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
+	client := &http.Client{Timeout: clientTimeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	return srv, resp
+}
+
 // TestServeTopicReplaysAfterLastEventID: events published while the
 // subscriber was away are written in order, with their original ids,
 // before an event published after the reconnect.
@@ -497,5 +521,179 @@ func TestServeTopicCursorOnTheTerminalCloses(t *testing.T) {
 	}
 	if got := b.subscribers("job"); got != 0 {
 		t.Fatalf("subscribers = %d, want 0", got)
+	}
+}
+
+// TestServeTopicSnapshotResetBeforeLiveEvents pins the snapshot mode
+// opening frame. The reset frame carries id 0 and an empty JSON object.
+// A live event follows it with the id the broker assigned.
+func TestServeTopicSnapshotResetBeforeLiveEvents(t *testing.T) {
+	b := New(Config{Heartbeat: time.Hour})
+	_, resp := serveSnapshotRequest(t, b, "snap", 5*time.Second, nil)
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("status = %d, want 200", resp.StatusCode)
+	}
+	for k, want := range map[string]string{
+		"Content-Type":      "text/event-stream",
+		"Cache-Control":     "no-store",
+		"X-Accel-Buffering": "no",
+	} {
+		if got := resp.Header.Get(k); got != want {
+			t.Errorf("header %s = %q, want %q", k, got, want)
+		}
+	}
+
+	got := readN(t, resp.Body, 1, 5*time.Second)
+	if want := "event: reset\nid: 0\ndata: {}\n\n"; got != want {
+		t.Fatalf("first frame = %q, want %q", got, want)
+	}
+
+	b.Publish("snap", Event{Name: "progress", Data: "live"})
+	got = readN(t, resp.Body, 1, 5*time.Second)
+	if want := "event: progress\nid: 1\ndata: \"live\"\n\n"; got != want {
+		t.Fatalf("live frame = %q, want %q", got, want)
+	}
+}
+
+// TestServeTopicSnapshotEventDuringSnapshotReadFollowsReset covers the
+// handoff with no gap. The response headers arriving proves the handler
+// already subscribed. Publishing before the client reads any body
+// stands in for a publish during the client snapshot read. That event
+// must arrive after the reset frame.
+func TestServeTopicSnapshotEventDuringSnapshotReadFollowsReset(t *testing.T) {
+	b := New(Config{Heartbeat: time.Hour})
+	_, resp := serveSnapshotRequest(t, b, "snapread", 5*time.Second, nil)
+	defer resp.Body.Close()
+
+	b.Publish("snapread", Event{Name: "progress", Data: "during"})
+	got := readN(t, resp.Body, 2, 5*time.Second)
+	want := "event: reset\nid: 0\ndata: {}\n\nevent: progress\nid: 1\ndata: \"during\"\n\n"
+	if got != want {
+		t.Fatalf("frames = %q, want %q", got, want)
+	}
+}
+
+// TestServeTopicSnapshotIgnoresCursorAndSkipsReplay: a cursor that is
+// still in the ring means nothing in snapshot mode. The handler writes
+// no replay frames. It follows only events published after it subscribes.
+func TestServeTopicSnapshotIgnoresCursorAndSkipsReplay(t *testing.T) {
+	b := New(Config{Heartbeat: time.Hour, Retain: time.Hour})
+	b.Publish("job", Event{Name: "progress", Data: "one"})
+	b.Publish("job", Event{Name: "progress", Data: "two"})
+	b.Publish("job", Event{Name: "progress", Data: "three"})
+
+	_, resp := serveSnapshotRequest(t, b, "job", 5*time.Second, map[string]string{"Last-Event-ID": "1"})
+	defer resp.Body.Close()
+
+	got := readN(t, resp.Body, 1, 5*time.Second)
+	if want := "event: reset\nid: 0\ndata: {}\n\n"; got != want {
+		t.Fatalf("first frame = %q, want %q (no replay before the reset)", got, want)
+	}
+
+	b.Publish("job", Event{Name: "progress", Data: "four"})
+	got = readN(t, resp.Body, 1, 5*time.Second)
+	if want := "event: progress\nid: 4\ndata: \"four\"\n\n"; got != want {
+		t.Fatalf("live frame = %q, want %q", got, want)
+	}
+}
+
+// TestServeTopicSnapshotResetPrecedesRetainedTerminal: a finished topic
+// answers snapshot mode with the reset frame and then the retained
+// terminal. The cursor equal to that terminal is ignored. The reset
+// frame consumes no broker sequence number, so the next publish takes
+// the id after the terminal.
+func TestServeTopicSnapshotResetPrecedesRetainedTerminal(t *testing.T) {
+	b := New(Config{Heartbeat: time.Hour, Retain: time.Hour})
+	b.Publish("job", Event{Name: "progress", Data: "page"})
+	b.Publish("job", Event{Name: "done", Data: "finished", Terminal: true})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/events", nil)
+	req.Header.Set("Last-Event-ID", "2")
+	b.ServeTopicSnapshot(rec, req, "job")
+	want := "event: reset\nid: 0\ndata: {}\n\nevent: done\nid: 2\ndata: \"finished\"\n\n"
+	if rec.Body.String() != want {
+		t.Fatalf("body = %q, want %q", rec.Body.String(), want)
+	}
+	if got := b.subscribers("job"); got != 0 {
+		t.Fatalf("subscribers = %d, want 0", got)
+	}
+
+	b.Publish("job", Event{Name: "progress", Data: "after"})
+	replay, sub := b.catchUp(context.Background(), "job", 2, true)
+	defer sub.Cancel()
+	if len(replay) != 1 || replay[0].ID != 3 || replay[0].Data != "after" {
+		t.Fatalf("replay after the reset = %+v, want only event 3", replay)
+	}
+}
+
+// TestServeTopicSnapshotClientDisconnectRemovesSubscriber mirrors the
+// ServeTopic disconnect pin for snapshot mode. Closing the body ends
+// the request context. The server must drop the dead subscriber.
+func TestServeTopicSnapshotClientDisconnectRemovesSubscriber(t *testing.T) {
+	b := New(Config{Heartbeat: time.Hour})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b.ServeTopicSnapshot(w, r, "snapdisc")
+	}))
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	// The response arriving proves the handler subscribed. Close before
+	// reading any body, so no frame read can mask a missing cleanup.
+	resp.Body.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for b.subscribers("snapdisc") != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("subscriber still registered 2s after the client disconnected")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// errSnapshotWrite is the failure the snapshotFailWriter reports.
+var errSnapshotWrite = errors.New("write refused")
+
+// snapshotFailWriter is a stream writer whose flush succeeds and whose
+// body write always fails. It stands in for a connection that dies on
+// the first frame.
+type snapshotFailWriter struct {
+	header http.Header
+}
+
+// Header returns the writer header map.
+func (w *snapshotFailWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = http.Header{}
+	}
+	return w.header
+}
+
+// WriteHeader accepts a status and writes nothing.
+func (w *snapshotFailWriter) WriteHeader(int) {}
+
+// Write always fails, so the reset frame write fails.
+func (w *snapshotFailWriter) Write([]byte) (int, error) {
+	return 0, errSnapshotWrite
+}
+
+// Flush succeeds, so the handler reaches the reset frame write.
+func (w *snapshotFailWriter) Flush() {}
+
+// TestServeTopicSnapshotFailedResetWriteRemovesSubscriber: a write
+// failure on the reset frame ends the handler. The subscription the
+// handler took before writing must not outlive it.
+func TestServeTopicSnapshotFailedResetWriteRemovesSubscriber(t *testing.T) {
+	b := New(Config{Heartbeat: time.Hour})
+	w := &snapshotFailWriter{}
+	req := httptest.NewRequest(http.MethodGet, "/events", nil)
+	b.ServeTopicSnapshot(w, req, "job")
+	if got := b.subscribers("job"); got != 0 {
+		t.Fatalf("subscribers after a failed reset write = %d, want 0", got)
 	}
 }
