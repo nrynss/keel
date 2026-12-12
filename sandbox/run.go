@@ -24,8 +24,9 @@ import (
 //
 // A panic from the OnID hook or from a provider call on this goroutine is
 // recovered instead of unwinding past destruction. Run still destroys the
-// sandbox, then returns an error naming the panic type. A panic the
-// provider raises on its own goroutine stays the provider's to handle.
+// sandbox, then returns an error naming the panic type. A panicking
+// output callback is recovered inside the stream writer, stops capture,
+// and joins the returned error the same way.
 func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 	if r == nil || r.provider == nil {
 		return Result{ExitCode: -1}, fmt.Errorf("sandbox: run: %w: runner is nil", ErrInvalid)
@@ -39,7 +40,15 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 	runCtx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 
-	id, err := r.provider.Create(runCtx, CreateSpec{TTL: r.ttl})
+	id, err := func() (id string, err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				id = ""
+				err = fmt.Errorf("sandbox: create panicked: %T", p)
+			}
+		}()
+		return r.provider.Create(runCtx, CreateSpec{TTL: r.ttl})
+	}()
 	if err != nil {
 		primary := fmt.Errorf("sandbox: create: %w", err)
 		if id == "" {
@@ -56,6 +65,7 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 	primary := func() (err error) {
 		defer func() {
 			if p := recover(); p != nil {
+				res.Artifacts = nil
 				err = fmt.Errorf("sandbox: panicked: %T", p)
 			}
 		}()
@@ -92,9 +102,9 @@ func (r *Runner) execute(ctx context.Context, req Request, res *Result) error {
 		}
 	}
 
-	cbMu := &sync.Mutex{}
-	stdout := &captureWriter{stream: StreamStdout, limit: r.maxOutputBytes, onOutput: r.onOutput, cbMu: cbMu, buf: []byte{}}
-	stderr := &captureWriter{stream: StreamStderr, limit: r.maxOutputBytes, onOutput: r.onOutput, cbMu: cbMu, buf: []byte{}}
+	cb := &callbackState{}
+	stdout := &captureWriter{stream: StreamStdout, limit: r.maxOutputBytes, onOutput: r.onOutput, cb: cb, buf: []byte{}}
+	stderr := &captureWriter{stream: StreamStderr, limit: r.maxOutputBytes, onOutput: r.onOutput, cb: cb, buf: []byte{}}
 	execReq := ExecRequest{
 		Argv:    append([]string(nil), req.Argv...),
 		Dir:     req.Dir,
@@ -103,19 +113,23 @@ func (r *Runner) execute(ctx context.Context, req Request, res *Result) error {
 	code, err := r.provider.Exec(ctx, id, execReq, stdout, stderr)
 	res.Stdout = stdout.buf
 	res.Stderr = stderr.buf
-	if err != nil {
-		return fmt.Errorf("sandbox: exec %s: %w", id, err)
-	}
-	res.ExitCode = code
 
 	var causes []error
+	if err != nil {
+		causes = append(causes, fmt.Errorf("sandbox: exec %s: %w", id, err))
+	} else {
+		res.ExitCode = code
+	}
+	if cbErr := cb.current(); cbErr != nil {
+		causes = append(causes, cbErr)
+	}
 	if stdout.overflow {
 		causes = append(causes, fmt.Errorf("sandbox: stdout: %w", ErrTooLarge))
 	}
 	if stderr.overflow {
 		causes = append(causes, fmt.Errorf("sandbox: stderr: %w", ErrTooLarge))
 	}
-	if code != 0 {
+	if err == nil && code != 0 {
 		causes = append(causes, fmt.Errorf("sandbox: command exited %d: %w", code, ErrExited))
 	}
 	if len(causes) > 0 {
@@ -174,7 +188,15 @@ func (r *Runner) Inspect(ctx context.Context, id string) (bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	exists, err := r.provider.Inspect(ctx, id)
+	exists, err := func() (exists bool, err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				exists = false
+				err = fmt.Errorf("sandbox: inspect %s panicked: %T", id, p)
+			}
+		}()
+		return r.provider.Inspect(ctx, id)
+	}()
 	if errors.Is(err, ErrNotFound) {
 		return false, nil
 	}
@@ -316,24 +338,57 @@ func remaining(ctx context.Context) time.Duration {
 // A provider may write to one stream from several goroutines at once. The
 // mutex guards the buffer, and the shared callback mutex serializes
 // callbacks across both streams.
+//
+// A panicking callback is recovered here, on whichever goroutine called
+// Write. Capture stops at that chunk on both streams, later writes fail
+// with the recorded panic error, and Run joins that error into its result.
+// The callback mutex unlocks through a defer, so a panic cannot poison
+// later writes or a later run on the same runner.
 type captureWriter struct {
 	stream   Stream
 	limit    int64
 	onOutput func(stream Stream, chunk []byte)
-	cbMu     *sync.Mutex
+	cb       *callbackState
 	mu       sync.Mutex
 	buf      []byte
 	overflow bool
+}
+
+// callbackState is the failure and serialization state both stream writers
+// share. The first callback panic stops every later callback.
+type callbackState struct {
+	mu  sync.Mutex
+	err error
+}
+
+// current returns the recorded callback panic error, if any.
+func (s *callbackState) current() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
 }
 
 // Write records the captured prefix of p and reports the progress chunk.
 func (w *captureWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if err := w.cb.current(); err != nil {
+		return 0, err
+	}
 	if w.onOutput != nil {
-		w.cbMu.Lock()
-		w.onOutput(w.stream, bytes.Clone(p))
-		w.cbMu.Unlock()
+		func() {
+			w.cb.mu.Lock()
+			defer w.cb.mu.Unlock()
+			defer func() {
+				if panicValue := recover(); panicValue != nil {
+					w.cb.err = fmt.Errorf("sandbox: output callback panicked: %T", panicValue)
+				}
+			}()
+			w.onOutput(w.stream, bytes.Clone(p))
+		}()
+		if err := w.cb.current(); err != nil {
+			return 0, err
+		}
 	}
 	if !w.overflow {
 		room := w.limit - int64(len(w.buf))

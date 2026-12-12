@@ -184,7 +184,8 @@ type Config struct {
 	// OnOutput receives each output chunk as the provider writes it. The
 	// chunk is a copy the callback may keep. Nil means no progress
 	// callback. Calls are serialized, so the callback needs no lock of
-	// its own for the two streams.
+	// its own for the two streams. A panicking callback stops capture and
+	// becomes the run error. It does not crash the process.
 	OnOutput func(stream Stream, chunk []byte)
 }
 

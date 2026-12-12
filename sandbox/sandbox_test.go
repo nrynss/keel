@@ -27,6 +27,8 @@ type fakeProvider struct {
 	calls       []string
 	createErr   error
 	createID    string
+	panicCreate bool
+	panicGet    map[string]bool
 	createTTL   time.Duration
 	putErrs     map[string]error
 	execFunc    func(ctx context.Context, id string, req ExecRequest, stdout, stderr io.Writer) (int, error)
@@ -82,6 +84,7 @@ func newFake() *fakeProvider {
 		getShortcut: map[string]func() io.ReadCloser{},
 		files:       map[string]map[string][]byte{},
 		inspectOK:   true,
+		panicGet:    map[string]bool{},
 	}
 }
 
@@ -102,6 +105,9 @@ func (f *fakeProvider) Create(_ context.Context, spec CreateSpec) (string, error
 	defer f.mu.Unlock()
 	f.recordLocked("create")
 	f.createTTL = spec.TTL
+	if f.panicCreate {
+		panic("create boom")
+	}
 	if f.createErr != nil {
 		return f.createID, f.createErr
 	}
@@ -168,6 +174,9 @@ func (f *fakeProvider) setFile(id, path string, data []byte) {
 
 func (f *fakeProvider) Get(_ context.Context, id, path string) (io.ReadCloser, error) {
 	f.record("get:" + path)
+	if f.panicGet[path] {
+		panic("get boom")
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if gerr, ok := f.getErrs[path]; ok {
@@ -827,6 +836,117 @@ func TestRunLimitExtremes(t *testing.T) {
 			t.Fatalf("err = %v, want ErrInvalid", err)
 		}
 	})
+}
+
+func TestRunPanickingCreateIsRecovered(t *testing.T) {
+	fake := newFake()
+	fake.panicCreate = true
+	r := newRunner(t, Config{Provider: fake})
+	res, err := r.Run(context.Background(), Request{Argv: []string{"tool"}})
+	if err == nil || !strings.Contains(err.Error(), "create panicked") {
+		t.Fatalf("err = %v, want a recovered create panic", err)
+	}
+	if res.ExitCode != -1 || res.ID != "" {
+		t.Fatalf("result %+v", res)
+	}
+	if got := fake.recorded(); got != "create" {
+		t.Fatalf("calls = %q, want create only", got)
+	}
+}
+
+func TestRunPanickingOutputCallback(t *testing.T) {
+	t.Run("same goroutine stops capture and poisons nothing", func(t *testing.T) {
+		fake := newFake()
+		fake.execFunc = func(_ context.Context, _ string, _ ExecRequest, stdout, stderr io.Writer) (int, error) {
+			_, _ = io.WriteString(stdout, "hel")
+			_, _ = io.WriteString(stdout, "lo")
+			_, _ = io.WriteString(stderr, "warn")
+			return 0, nil
+		}
+		calls := 0
+		panicOnce := true
+		r := newRunner(t, Config{Provider: fake, OnOutput: func(Stream, []byte) {
+			calls++
+			if panicOnce {
+				panicOnce = false
+				panic("output boom")
+			}
+		}})
+		res, err := r.Run(context.Background(), Request{Argv: []string{"tool"}})
+		if err == nil || !strings.Contains(err.Error(), "output callback panicked") {
+			t.Fatalf("err = %v, want the callback panic", err)
+		}
+		if calls != 1 {
+			t.Fatalf("callback calls = %d, want exactly the panicking call", calls)
+		}
+		if res.ID == "" || !strings.Contains(fake.recorded(), "destroy:"+res.ID) {
+			t.Fatalf("calls = %q, want destroy attempted", fake.recorded())
+		}
+		// The shared callback mutex must not stay locked. A second run on
+		// the same runner reaches its callbacks again.
+		res2, err := r.Run(context.Background(), Request{Argv: []string{"tool"}})
+		if err != nil {
+			t.Fatalf("second run: %v", err)
+		}
+		if string(res2.Stdout) != "hello" || calls != 4 {
+			t.Fatalf("second run stdout %q callback calls %d", res2.Stdout, calls)
+		}
+	})
+	t.Run("writer goroutine panic is recovered in the writer", func(t *testing.T) {
+		fake := newFake()
+		fake.execFunc = func(_ context.Context, _ string, _ ExecRequest, stdout, _ io.Writer) (int, error) {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, _ = io.WriteString(stdout, "chunk")
+			}()
+			<-done
+			return 0, nil
+		}
+		r := newRunner(t, Config{Provider: fake, OnOutput: func(Stream, []byte) {
+			panic("output boom")
+		}})
+		res, err := r.Run(context.Background(), Request{Argv: []string{"tool"}})
+		if err == nil || !strings.Contains(err.Error(), "output callback panicked") {
+			t.Fatalf("err = %v, want the callback panic", err)
+		}
+		if !strings.Contains(fake.recorded(), "destroy:"+res.ID) {
+			t.Fatalf("calls = %q, want destroy attempted", fake.recorded())
+		}
+	})
+}
+
+func TestRunPanicDuringCollectClearsArtifacts(t *testing.T) {
+	fake := newFake()
+	fake.getBodies["good.txt"] = []byte("kept?")
+	fake.panicGet["boom.txt"] = true
+	r := newRunner(t, Config{Provider: fake})
+	res, err := r.Run(context.Background(), Request{Argv: []string{"tool"}, Outputs: []string{"good.txt", "boom.txt"}})
+	if err == nil || !strings.Contains(err.Error(), "panicked") {
+		t.Fatalf("err = %v, want a recovered panic", err)
+	}
+	if len(res.Artifacts) != 0 {
+		t.Fatalf("artifacts %+v, want none after a collect panic", res.Artifacts)
+	}
+	if !strings.Contains(fake.recorded(), "destroy:"+res.ID) {
+		t.Fatalf("calls = %q, want destroy attempted", fake.recorded())
+	}
+}
+
+func TestRunOverflowSurvivesTransportError(t *testing.T) {
+	fake := newFake()
+	fake.execFunc = func(_ context.Context, _ string, _ ExecRequest, stdout, _ io.Writer) (int, error) {
+		_, _ = io.WriteString(stdout, "12345")
+		return 0, errBoom
+	}
+	r := newRunner(t, Config{Provider: fake, MaxOutputBytes: 4})
+	res, err := r.Run(context.Background(), Request{Argv: []string{"tool"}})
+	if !errors.Is(err, ErrTooLarge) || !errors.Is(err, errBoom) {
+		t.Fatalf("err = %v, want both overflow and transport causes", err)
+	}
+	if res.ExitCode != -1 {
+		t.Fatalf("exit = %d, want -1", res.ExitCode)
+	}
 }
 
 func TestRunConcurrentIsolated(t *testing.T) {
