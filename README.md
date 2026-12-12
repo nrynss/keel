@@ -488,6 +488,7 @@ runner, err := sandbox.NewRunner(sandbox.Config{Provider: provider})
 The shape sits in `liveSandcoveryRunner` in the example file. No example calls it. Supply the key yourself. The provider package reads no environment. Creating a sandbox bills by time at the provider rate until it is destroyed. That bill is real money on a live run.
 
 ```go
+var chunks int64
 runner, err := sandbox.NewRunner(sandbox.Config{
 	Provider: provider,
 	OnID: func(ctx context.Context, id string) error {
@@ -508,7 +509,7 @@ mux.HandleFunc("GET /jobs/{id}/events", func(w http.ResponseWriter, r *http.Requ
 })
 ```
 
-Subscribe first. Then read the saved state with `jobs.Result(ctx, jobID)`. That result is the authoritative snapshot. ServeTopic replays retained frames after Last-Event-ID. It then follows live events. A missed replay still leaves the stored result. Deduplicate the terminal event by job id.
+Subscribe first. Then read the saved state with `runner.Result(ctx, jobID)`. That result is the authoritative snapshot. ServeTopic replays retained frames after Last-Event-ID. It then follows live events. A missed replay still leaves the stored result. Deduplicate the terminal event by job id.
 
 ```go
 savedID, err := loadSandboxID(ctx, jobID)
@@ -520,15 +521,25 @@ if err != nil {
 	return err
 }
 if exists {
+	body, err := provider.Get(ctx, savedID, "output.txt")
+	if err != nil {
+		return err
+	}
+	data, err := io.ReadAll(io.LimitReader(body, maxArtifact+1))
+	_ = body.Close()
+	if err != nil {
+		return err
+	}
+	// Persist data here, under the same caps the run used.
 	if err := runner.Destroy(ctx, savedID); err != nil {
 		return err
 	}
 }
 ```
 
-After an interrupted attempt, load the saved sandbox id. Call Inspect on the runner. Destroy it when Inspect reports it present. Only then decide whether a new run is safe. Never reissue the command blindly. Completion is unknown after a lost reply.
+After an interrupted attempt, load the saved sandbox id. Call Inspect on the runner. When it still exists, read any declared output through the provider first. Persist what completes the set, then destroy the sandbox. Only then decide whether a new run is safe. Never reissue the command blindly. Completion is unknown after a lost reply.
 
-Persist collected bytes into the mediastore you already opened.
+Persist collected bytes into the mediastore you already opened. Open that store with `ContentTypes` holding `text/plain` for this fixture. The default set holds no text type. Give `Config.Authorize` a func that admits the owning caller. A nil authorizer refuses every private blob with a 404 response.
 
 ```go
 blobID, err := store.Persist(ctx, bytes.NewReader(res.Artifacts[0].Data), mediastore.Put{
@@ -541,21 +552,29 @@ if err != nil {
 }
 ```
 
-Name the owner in Put. Set Visibility to Private. Return blobID from the job work in production wiring. The job and stream then carry that reference. They do not carry the file bytes.
+Name the owner in Put. Set Visibility to Private. Return blobID from the job work in production wiring. A client reads that reference from the stored job result. The stream carries progress and terminal status only. It carries neither the reference nor the file bytes.
 
-Wrap the start handler with gate.Protect. That refusal happens before any allocation. Put the run inside the work Meter.Call runs.
+Protect the start handler through the gate method form `g.Protect(rule, startHandler)` with a valid rule. That refusal happens before any allocation. Put the run inside the work `meter.Call` runs.
 
 ```go
 usage, err := meter.Call(ctx, estimate, "sandbox", jobID, func(ctx context.Context) (cost.Usage, error) {
-	if _, err := runner.Run(ctx, request); err != nil {
+	res, err := runner.Run(ctx, request)
+	if err != nil {
+		// Record the spend as unresolved, keyed by res.ID and jobID.
+		// A sandbox bills from creation, so a failed run can still
+		// have spent provider money. Check the provider record for
+		// res.ID before anyone treats the run as free.
 		return cost.Usage{}, err
 	}
-	// Price comes from the confirmed provider record for the sandbox.
-	return cost.Usage{Price: confirmedPrice, Measured: true}, nil
+	price, err := confirmedPriceFor(res.ID)
+	if err != nil {
+		return cost.Usage{}, err
+	}
+	return cost.Usage{Price: price, Measured: true}, nil
 })
 ```
 
-Call reserves the estimate before work runs. Estimated spend is that reservation. Confirmed spend is the settled measured price. Settle only against confirmed units. A sandbox Result carries no price. It confirms no units by itself. A run interrupted by a restart can leave a durable reservation held. It stays unresolved until reconciliation decides. A live Call error frees its hold and books nothing. That release confirms no provider charge either.
+`Call` reserves the estimate before work runs. Estimated spend is that reservation. Confirmed spend is the settled measured price. Settle only against confirmed units. A sandbox `Result` carries no price. It confirms no units by itself. The confirmed price for one sandbox comes from your provider account record for its id, read by your own code. A work error frees the hold and books nothing in the local ledger. That release proves nothing provider side. Record the spend as unresolved before returning the error, then check the provider record. A sink refusal after settle returns `cost.ErrUnrecordedCharge`. That path booked the spend and lost only the charge row. Surface it for recording instead of treating the run as free. A restart can strand a durable reservation. The store frees it when `ReservationTTL` passes, ten minutes by default. Expiry returns the budget and books nothing. Expiry also proves no provider charge. Reconciliation after a restart is the provider record check, not a hold settlement.
 
 ### Reuse a paid generation
 
