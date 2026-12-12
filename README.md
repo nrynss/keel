@@ -62,6 +62,7 @@ else is pure Go, and `CGO_ENABLED=0` builds the whole module.
 | `providertask` | Provider tasks recorded by idempotency key, created once, polled to a verdict, driven by one process at a time under a lease, with a query window refusal and jittered backoff |
 | `revision` | Document history with compare-and-set commits that refuse a stale parent with the head, pinned approved takes that pruning spares, proposals that apply only when a person accepts them, and keyset-paged listings of a document's history and proposals and of an owner's documents |
 | `identity` | Guest sessions resolved from a signed cookie or a bearer token, sign-in by emailed code or an external provider, guest upgrade with a conflict rule, and account deletion as one resumable job |
+| `sandbox` | One bounded workload in a fresh provider environment, with staged inputs, streamed output, declared artifacts collected after a zero exit, and destruction on an independent context when the id is known |
 
 The table lists the packages an application imports, and the paragraph below it names the SQLite
 store packages. The one exception is `tools/conventions`, which serves this repository's own
@@ -441,6 +442,27 @@ task at a time, and the driver that stalled past its lease checks its token befo
 the provider's report over `stream`. Provider webhooks are out of scope, and a later Spec field
 could accept one in place of the polling loop. `providertask/sqlitestore` owns the store's
 migration, like every other store here.
+
+### Run one file workload in a fresh environment
+
+```go
+runner, err := sandbox.NewRunner(sandbox.Config{
+    Provider: provider,
+    OnID: func(ctx context.Context, id string) error {
+        return saveSandboxID(ctx, jobID, id)
+    },
+})
+
+res, err := runner.Run(ctx, sandbox.Request{
+    Argv:    []string{"./tool", "input.txt"},
+    Inputs:  []sandbox.File{{Path: "input.txt", Data: inputBytes}},
+    Outputs: []string{"output.txt"},
+})
+```
+
+`sandbox` runs one bounded workload against a caller supplied provider. It stages the named inputs, runs the command with its arguments, streams stdout and stderr to the progress callback, and collects the declared outputs after a zero exit. A nonzero exit reports in `Result.ExitCode` and skips collection. A transport failure reports no exit code, and the run never repeats the command after an uncertain outcome.
+
+The sandbox id reaches `OnID` the moment the provider allocates it. Persist it there, and a later process can call `Inspect` and `Destroy` on the runner to reconcile the same sandbox. Run destroys the sandbox on every path once the id is known. Destruction runs on a bounded context without the caller's cancellation. A cleanup failure returns in `Result.CleanupErr` beside the primary error. Limits bound the run time, each input, each captured stream, and each artifact plus the collected total.
 
 ### Reuse a paid generation
 
