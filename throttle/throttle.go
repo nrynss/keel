@@ -39,6 +39,13 @@
 // it while its first attempt queues for a rate slot. A slot handed out before
 // the cap freed would space the queue and not the starts. The backoff waits
 // outside the slot, so a retry does not keep a place another call could use.
+//
+// A PriorityGate shares one cap between background and interactive attempts.
+// Reserved places stay closed to background work. Interactive work may use
+// them, so it need not wait for running background work to finish. A burst
+// bound limits how often interactive work passes queued background work. The
+// backoff holds no place on either gate, and a retry rejoins admission. A
+// PriorityGate coordinates only callers that share it in one process.
 package throttle
 
 import (
@@ -248,6 +255,19 @@ func New(limit int) *Gate {
 // queues. The retries inside the loop wait on their own backoff and hint,
 // which is the backstop for refusals the pacing could not see coming.
 func (g *Gate) Retry(ctx context.Context, cfg Config, retryable Retryable, call Call) error {
+	return retryLoop(ctx, cfg, retryable, call, func(ctx context.Context) (func(), error) {
+		if err := g.acquire(ctx); err != nil {
+			return nil, err
+		}
+		return func() { g.release() }, nil
+	})
+}
+
+// retryLoop runs call with the shared retry, pacing and budget behaviour. It
+// takes one place through acquire for each attempt and gives it back through
+// the returned release before any backoff. The first attempt paces inside its
+// place. A nil place means the caller holds no cap for that attempt.
+func retryLoop(ctx context.Context, cfg Config, retryable Retryable, call Call, acquire func(context.Context) (func(), error)) error {
 	pacer := pacerFor(cfg)
 	attempts := cfg.attempts()
 	backoff := cfg.backoff()
@@ -263,7 +283,8 @@ func (g *Gate) Retry(ctx context.Context, cfg Config, retryable Retryable, call 
 	var waited time.Duration
 	var limitedTries, transientTries int
 	for attempt := 1; ; attempt++ {
-		if acquireErr := g.acquire(ctx); acquireErr != nil {
+		release, acquireErr := acquire(ctx)
+		if acquireErr != nil {
 			if err != nil {
 				return interrupted(acquireErr, err)
 			}
@@ -274,12 +295,12 @@ func (g *Gate) Retry(ctx context.Context, cfg Config, retryable Retryable, call 
 			// out when the caller can really start. A first attempt
 			// whose context ends in the queue gives the place back.
 			if perr := pacer.Wait(ctx); perr != nil {
-				g.release()
+				release()
 				return perr
 			}
 		}
 		err = call()
-		g.release()
+		release()
 		if err == nil {
 			return nil
 		}
