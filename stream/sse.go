@@ -17,8 +17,8 @@ import (
 // every real event, so pings appear only between events.
 //
 // When the request carries Last-Event-ID and that id is still in the
-// topic's ring, the frames published after it are written first, each
-// with the id it was published under, and only then does the handler
+// topic's ring, the frames published after it are written first. Each
+// frame keeps the id it was published under. Only then does the handler
 // follow the live subscription. Ids increase for the life of the broker,
 // so a cursor from a topic this process has already dropped cannot match
 // a frame in a later ring. A missing header, a zero cursor, an evicted

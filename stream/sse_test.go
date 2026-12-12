@@ -697,3 +697,69 @@ func TestServeTopicSnapshotFailedResetWriteRemovesSubscriber(t *testing.T) {
 		t.Fatalf("subscribers after a failed reset write = %d, want 0", got)
 	}
 }
+
+// TestServeTopicEvictedCursorSubscribesLive: a cursor that has fallen
+// out of the ring takes the fresh subscribe path in default mode. The
+// handler writes no replay for it. The exact bytes below also pin the
+// default opening. No reset frame precedes the first live event.
+func TestServeTopicEvictedCursorSubscribesLive(t *testing.T) {
+	b := New(Config{Heartbeat: time.Hour, Retain: time.Hour, Replay: 2})
+	b.Publish("job", Event{Name: "progress", Data: "one"})
+	b.Publish("job", Event{Name: "progress", Data: "two"})
+	b.Publish("job", Event{Name: "progress", Data: "three"})
+
+	_, resp := serveRequest(t, b, "job", 5*time.Second, map[string]string{"Last-Event-ID": "1"})
+	defer resp.Body.Close()
+
+	b.Publish("job", Event{Name: "progress", Data: "four"})
+	got := readN(t, resp.Body, 1, 5*time.Second)
+	if want := "event: progress\nid: 4\ndata: \"four\"\n\n"; got != want {
+		t.Fatalf("first frame after an evicted cursor = %q, want %q", got, want)
+	}
+}
+
+// TestServeTopicFutureCursorSubscribesLive: a cursor ahead of every id
+// this process has issued also takes the fresh subscribe path. It is
+// not an error. The next publish is the first frame the client sees.
+func TestServeTopicFutureCursorSubscribesLive(t *testing.T) {
+	b := New(Config{Heartbeat: time.Hour, Retain: time.Hour})
+	b.Publish("job", Event{Name: "progress", Data: "one"})
+	b.Publish("job", Event{Name: "progress", Data: "two"})
+
+	_, resp := serveRequest(t, b, "job", 5*time.Second, map[string]string{"Last-Event-ID": "99"})
+	defer resp.Body.Close()
+
+	b.Publish("job", Event{Name: "progress", Data: "three"})
+	got := readN(t, resp.Body, 1, 5*time.Second)
+	if want := "event: progress\nid: 3\ndata: \"three\"\n\n"; got != want {
+		t.Fatalf("first frame after a future cursor = %q, want %q", got, want)
+	}
+}
+
+// TestRestartCursorHitsNewRingInDefaultModeButSnapshotResets pins the
+// restart caveat. A fresh Broker stands in for a restarted process. Its
+// ids start at one again, so an old cursor can match an unrelated
+// event in the new ring. Default mode replays from that match. Snapshot
+// mode ignores the same old cursor and resets first.
+func TestRestartCursorHitsNewRingInDefaultModeButSnapshotResets(t *testing.T) {
+	b := New(Config{Heartbeat: time.Hour, Retain: time.Hour})
+	b.Publish("job", Event{Name: "progress", Data: "new-one"})
+	b.Publish("job", Event{Name: "done", Data: "finished", Terminal: true})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/events", nil)
+	req.Header.Set("Last-Event-ID", "1")
+	b.ServeTopic(rec, req, "job")
+	if want := "event: done\nid: 2\ndata: \"finished\"\n\n"; rec.Body.String() != want {
+		t.Fatalf("default body after a restart = %q, want %q", rec.Body.String(), want)
+	}
+
+	snap := httptest.NewRecorder()
+	snapReq := httptest.NewRequest(http.MethodGet, "/events", nil)
+	snapReq.Header.Set("Last-Event-ID", "1")
+	b.ServeTopicSnapshot(snap, snapReq, "job")
+	want := "event: reset\nid: 0\ndata: {}\n\nevent: done\nid: 2\ndata: \"finished\"\n\n"
+	if snap.Body.String() != want {
+		t.Fatalf("snapshot body after a restart = %q, want %q", snap.Body.String(), want)
+	}
+}
