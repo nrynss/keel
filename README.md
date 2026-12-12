@@ -43,7 +43,7 @@ else is pure Go, and `CGO_ENABLED=0` builds the whole module.
 | `duration` | WAV and MP3 length read from the bytes themselves, for a runtime that ships ffmpeg without ffprobe |
 | `cost` | Prices in the minor units of one denomination, USD nanodollars by default or a provider's credit, a ledger of charges that name their unit, budgets that refuse before a call, keyed budgets that divide one pool by owner, grants that lapse, and a meter that drives an in-memory or a durable budget and records each settle in an app-chosen charge sink |
 | `cache` | Content-addressed reuse of paid generations, keyed on a canonical hash of the request, with one make per key across concurrent callers, age expiry, and optional caching of permanent refusals |
-| `throttle` | Retry of a paid call that failed for a reason a wait can clear, with full-jitter backoff, provider retry-after hints, separate attempt budgets, pacing of call starts under a per-minute cap shared by name, and an optional cap on how many calls run at once |
+| `throttle` | Retry of a paid call that failed for a reason a wait can clear, with full-jitter backoff, provider retry-after hints, separate attempt budgets, pacing of call starts under a per-minute cap shared by name, an optional cap on how many calls run at once, and priority admission between background and interactive attempts |
 | `flag` | Runtime flags an operator flips without a restart, read through to the store with a declared default for a missing row |
 | `caption` | Word timings to SRT and WebVTT subtitle files as a pure function, with cues grouped by line length and duration |
 | `film` | A title card, captioned stills, and an end card joined by a stream copy, with the length computed in Go |
@@ -343,6 +343,29 @@ through the config, which is what makes the pacing tests virtual.
 `throttle.New` caps how many calls run
 at once. The cap is held only while a call runs, and the backoff waits outside
 it. `cost.Meter` still reserves and settles. This package only paces the call.
+
+Share one cap between two classes with `throttle.NewPriorityGate`. The example
+below allows three calls at once in total. It reserves one of those places
+for interactive work. Background work may use at most two places, even while
+the reserved place sits idle. Interactive work may use all three places.
+Passing zero as the burst adopts the default bound of four consecutive
+interactive grants. An interactive attempt may pass queued background work up
+to that bound before background work goes next. Running work is never
+interrupted to free a place.
+
+```go
+gate, err := throttle.NewPriorityGate(3, 1, 0)
+if err != nil {
+    return err
+}
+batchErr := gate.Retry(ctx, cfg, retryable, submitPage, throttle.Background)
+urgentErr := gate.Retry(ctx, cfg, retryable, submitPage, throttle.Interactive)
+```
+
+Admission is granted before pacing on the first attempt. Admitted pacing
+keeps its place, so later interactive work cannot preempt it. Both classes
+still draw on the one pacer for a named rate. Each retry rejoins admission
+for its class, and the backoff between attempts holds no place.
 
 ### Run a provider task that survives a restart
 
