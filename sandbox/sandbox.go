@@ -108,11 +108,13 @@ type ExecRequest struct {
 // package, the way storage backends do elsewhere in this module. Every
 // method honours ctx. An implementation must be safe for concurrent use.
 //
-// Create returns the new sandbox id. An error return carries no usable id,
-// and Run never asks for a second allocation after one. Once Create
-// succeeds, the caller may learn the id only through Config.OnID, so a
-// provider that loses a create reply leaves an environment the caller
-// cannot reconcile by id. Operators reconcile that case provider side.
+// Create returns the new sandbox id. An implementation that learns the id
+// and then fails may return both together. Run destroys that sandbox
+// before returning the create error. An implementation that loses the
+// create reply returns no id, and Run asks for no second allocation. That
+// lost environment is the caller's to reconcile provider side, because no
+// id ever reached it. Once Create succeeds, the caller may learn the id
+// only through Config.OnID.
 //
 // Put writes body at path inside the sandbox. A set executable asks the
 // provider to mark the file executable before any command runs.
@@ -239,7 +241,7 @@ func NewRunner(cfg Config) (*Runner, error) {
 	if r.maxArtifactBytes == 0 {
 		r.maxArtifactBytes = defaultMaxArtifactBytes
 	}
-	if r.ttl > 0 && r.ttl < r.timeout+r.cleanupTimeout {
+	if r.ttl > 0 && (r.ttl < r.timeout || r.ttl-r.timeout < r.cleanupTimeout) {
 		return nil, fmt.Errorf("sandbox: new runner: %w: TTL must cover timeout plus cleanup", ErrInvalid)
 	}
 	return r, nil
@@ -292,7 +294,8 @@ type Request struct {
 
 // Result is what one run produced. Run returns it even when the error is
 // non-nil, so the sandbox id and the cleanup failure stay available to the
-// caller. Before allocation succeeds, Result is the zero value.
+// caller. ExitCode is -1 in every result where no exit was observed,
+// before allocation as well as after.
 type Result struct {
 	// ID is the sandbox the provider allocated. It is set as soon as the
 	// provider allocation succeeds, even when a later step fails.

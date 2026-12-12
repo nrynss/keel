@@ -21,25 +21,46 @@ import (
 // when the error is non-nil. A cleanup failure joins the error and also
 // returns in Result.CleanupErr, so both causes stay matchable. A destroy
 // that reports the sandbox already gone counts as cleaned.
+//
+// A panic from the OnID hook or from a provider call on this goroutine is
+// recovered instead of unwinding past destruction. Run still destroys the
+// sandbox, then returns an error naming the panic type. A panic the
+// provider raises on its own goroutine stays the provider's to handle.
 func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 	if r == nil || r.provider == nil {
-		return Result{}, fmt.Errorf("sandbox: run: %w: runner is nil", ErrInvalid)
+		return Result{ExitCode: -1}, fmt.Errorf("sandbox: run: %w: runner is nil", ErrInvalid)
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := r.validateRequest(req); err != nil {
-		return Result{}, err
+		return Result{ExitCode: -1}, err
 	}
 	runCtx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 
 	id, err := r.provider.Create(runCtx, CreateSpec{TTL: r.ttl})
 	if err != nil {
-		return Result{}, fmt.Errorf("sandbox: create: %w", err)
+		primary := fmt.Errorf("sandbox: create: %w", err)
+		if id == "" {
+			return Result{ExitCode: -1}, primary
+		}
+		res := Result{ID: id, ExitCode: -1, Stdout: []byte{}, Stderr: []byte{}}
+		if cleanupErr := r.destroy(ctx, id); cleanupErr != nil {
+			res.CleanupErr = cleanupErr
+			return res, errors.Join(primary, cleanupErr)
+		}
+		return res, primary
 	}
 	res := Result{ID: id, ExitCode: -1, Stdout: []byte{}, Stderr: []byte{}}
-	primary := r.execute(runCtx, req, &res)
+	primary := func() (err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				err = fmt.Errorf("sandbox: panicked: %T", p)
+			}
+		}()
+		return r.execute(runCtx, req, &res)
+	}()
 	cleanupErr := r.destroy(ctx, id)
 	if cleanupErr != nil {
 		res.CleanupErr = cleanupErr
@@ -72,8 +93,8 @@ func (r *Runner) execute(ctx context.Context, req Request, res *Result) error {
 	}
 
 	cbMu := &sync.Mutex{}
-	stdout := &captureWriter{stream: StreamStdout, limit: r.maxOutputBytes, onOutput: r.onOutput, cbMu: cbMu}
-	stderr := &captureWriter{stream: StreamStderr, limit: r.maxOutputBytes, onOutput: r.onOutput, cbMu: cbMu}
+	stdout := &captureWriter{stream: StreamStdout, limit: r.maxOutputBytes, onOutput: r.onOutput, cbMu: cbMu, buf: []byte{}}
+	stderr := &captureWriter{stream: StreamStderr, limit: r.maxOutputBytes, onOutput: r.onOutput, cbMu: cbMu, buf: []byte{}}
 	execReq := ExecRequest{
 		Argv:    append([]string(nil), req.Argv...),
 		Dir:     req.Dir,
@@ -87,45 +108,51 @@ func (r *Runner) execute(ctx context.Context, req Request, res *Result) error {
 	}
 	res.ExitCode = code
 
-	var overflow error
+	var causes []error
 	if stdout.overflow {
-		overflow = errors.Join(overflow, fmt.Errorf("sandbox: stdout: %w", ErrTooLarge))
+		causes = append(causes, fmt.Errorf("sandbox: stdout: %w", ErrTooLarge))
 	}
 	if stderr.overflow {
-		overflow = errors.Join(overflow, fmt.Errorf("sandbox: stderr: %w", ErrTooLarge))
-	}
-	if overflow != nil {
-		return overflow
+		causes = append(causes, fmt.Errorf("sandbox: stderr: %w", ErrTooLarge))
 	}
 	if code != 0 {
-		return fmt.Errorf("sandbox: command exited %d: %w", code, ErrExited)
+		causes = append(causes, fmt.Errorf("sandbox: command exited %d: %w", code, ErrExited))
+	}
+	if len(causes) > 0 {
+		return errors.Join(causes...)
 	}
 	return r.collect(ctx, req, res)
 }
 
-// collect reads each declared output inside every cap. An oversized or
-// unreadable artifact is left out of the result.
+// collect reads each declared output inside every cap. A failed collect
+// clears every artifact collected so far, so the result never carries a
+// partial set beside its error.
 func (r *Runner) collect(ctx context.Context, req Request, res *Result) error {
+	fail := func(err error) error {
+		res.Artifacts = nil
+		return err
+	}
 	var total int64
 	for _, outPath := range req.Outputs {
 		rc, err := r.provider.Get(ctx, res.ID, outPath)
 		if err != nil {
-			return fmt.Errorf("sandbox: collect %s: %w", outPath, err)
+			return fail(fmt.Errorf("sandbox: collect %s: %w", outPath, err))
 		}
 		remaining := r.maxArtifactBytes - total
-		data, readErr := io.ReadAll(io.LimitReader(rc, remaining+1))
+		readLimit := remaining
+		if remaining < maxInt64 {
+			readLimit = remaining + 1
+		}
+		data, readErr := io.ReadAll(io.LimitReader(rc, readLimit))
 		closeErr := rc.Close()
 		if readErr != nil {
-			return fmt.Errorf("sandbox: collect %s: %w", outPath, readErr)
+			return fail(fmt.Errorf("sandbox: collect %s: %w", outPath, readErr))
 		}
 		if closeErr != nil {
-			return fmt.Errorf("sandbox: collect %s: %w", outPath, closeErr)
+			return fail(fmt.Errorf("sandbox: collect %s: %w", outPath, closeErr))
 		}
 		if int64(len(data)) > remaining {
-			return fmt.Errorf("sandbox: collect %s: %w", outPath, ErrTooLarge)
-		}
-		if int64(len(data)) > r.maxArtifactBytes {
-			return fmt.Errorf("sandbox: collect %s: %w", outPath, ErrTooLarge)
+			return fail(fmt.Errorf("sandbox: collect %s: %w", outPath, ErrTooLarge))
 		}
 		total += int64(len(data))
 		res.Artifacts = append(res.Artifacts, Artifact{Path: outPath, Data: data})
@@ -173,13 +200,26 @@ func (r *Runner) Destroy(ctx context.Context, id string) error {
 	return r.destroy(ctx, id)
 }
 
+// maxInt64 is the largest duration and byte count the limit arithmetic
+// must survive without wrapping.
+const maxInt64 = int64(^uint64(0) >> 1)
+
 // destroy removes one sandbox under the cleanup bound. The context drops
 // the caller's cancellation and keeps its values. A provider report that
-// the sandbox is already gone counts as cleaned.
+// the sandbox is already gone counts as cleaned. A panicking Destroy
+// becomes a cleanup error naming the panic type.
 func (r *Runner) destroy(ctx context.Context, id string) error {
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.cleanupTimeout)
 	defer cancel()
-	if err := r.provider.Destroy(dctx, id); err != nil {
+	err := func() (err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				err = fmt.Errorf("sandbox: destroy %s panicked: %T", id, p)
+			}
+		}()
+		return r.provider.Destroy(dctx, id)
+	}()
+	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return nil
 		}
@@ -273,17 +313,23 @@ func remaining(ctx context.Context) time.Duration {
 // captureWriter keeps a bounded prefix of one stream and forwards each
 // chunk to the progress callback. Bytes past the cap are discarded, and
 // the write still reports success so the command runs to its observed exit.
+// A provider may write to one stream from several goroutines at once. The
+// mutex guards the buffer, and the shared callback mutex serializes
+// callbacks across both streams.
 type captureWriter struct {
 	stream   Stream
 	limit    int64
 	onOutput func(stream Stream, chunk []byte)
 	cbMu     *sync.Mutex
+	mu       sync.Mutex
 	buf      []byte
 	overflow bool
 }
 
 // Write records the captured prefix of p and reports the progress chunk.
 func (w *captureWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.onOutput != nil {
 		w.cbMu.Lock()
 		w.onOutput(w.stream, bytes.Clone(p))

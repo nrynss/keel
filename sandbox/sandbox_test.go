@@ -26,6 +26,7 @@ type fakeProvider struct {
 
 	calls       []string
 	createErr   error
+	createID    string
 	createTTL   time.Duration
 	putErrs     map[string]error
 	execFunc    func(ctx context.Context, id string, req ExecRequest, stdout, stderr io.Writer) (int, error)
@@ -102,7 +103,7 @@ func (f *fakeProvider) Create(_ context.Context, spec CreateSpec) (string, error
 	f.recordLocked("create")
 	f.createTTL = spec.TTL
 	if f.createErr != nil {
-		return "", f.createErr
+		return f.createID, f.createErr
 	}
 	f.nextID++
 	id := fmt.Sprintf("sbx-%d", f.nextID)
@@ -353,8 +354,8 @@ func TestRunCreateFailureAllocatesOnce(t *testing.T) {
 	if !errors.Is(err, errBoom) {
 		t.Fatalf("err = %v", err)
 	}
-	if res.ID != "" || res.ExitCode != 0 {
-		t.Fatalf("result %+v, want zero", res)
+	if res.ID != "" || res.ExitCode != -1 {
+		t.Fatalf("result %+v, want no id and exit -1", res)
 	}
 	if got := fake.recorded(); got != "create" {
 		t.Fatalf("calls = %q, want one create and no destroy", got)
@@ -538,7 +539,7 @@ func TestRunArtifactLimits(t *testing.T) {
 			t.Fatalf("artifacts %+v, want none", res.Artifacts)
 		}
 	})
-	t.Run("total past cap omits later artifact", func(t *testing.T) {
+	t.Run("total past cap clears the whole set", func(t *testing.T) {
 		fake := newFake()
 		fake.getBodies["a.bin"] = []byte{1, 2, 3}
 		fake.getBodies["b.bin"] = []byte{4, 5}
@@ -547,8 +548,8 @@ func TestRunArtifactLimits(t *testing.T) {
 		if !errors.Is(err, ErrTooLarge) {
 			t.Fatalf("err = %v", err)
 		}
-		if len(res.Artifacts) != 1 || res.Artifacts[0].Path != "a.bin" {
-			t.Fatalf("artifacts %+v", res.Artifacts)
+		if len(res.Artifacts) != 0 {
+			t.Fatalf("artifacts %+v, want none after a failed collect", res.Artifacts)
 		}
 	})
 	t.Run("zero byte artifact passes", func(t *testing.T) {
@@ -696,6 +697,136 @@ func TestInspectAndDestroyReconcile(t *testing.T) {
 	if last != nil {
 		t.Fatalf("destroy ctx err = %v, want live cleanup context", last)
 	}
+}
+
+func TestRunPanickingHookStillDestroys(t *testing.T) {
+	fake := newFake()
+	r := newRunner(t, Config{Provider: fake, OnID: func(context.Context, string) error {
+		panic("hook boom")
+	}})
+	res, err := r.Run(context.Background(), Request{Argv: []string{"tool"}})
+	if err == nil || !strings.Contains(err.Error(), "panicked") {
+		t.Fatalf("err = %v, want a recovered panic error", err)
+	}
+	if res.ID == "" || res.ExitCode != -1 {
+		t.Fatalf("result %+v", res)
+	}
+	want := "create,destroy:" + res.ID
+	if got := fake.recorded(); got != want {
+		t.Fatalf("calls = %q, want %q", got, want)
+	}
+}
+
+func TestRunPanickingProviderStillDestroys(t *testing.T) {
+	fake := newFake()
+	fake.execFunc = func(context.Context, string, ExecRequest, io.Writer, io.Writer) (int, error) {
+		panic("exec boom")
+	}
+	r := newRunner(t, Config{Provider: fake})
+	res, err := r.Run(context.Background(), Request{Argv: []string{"tool"}})
+	if err == nil || !strings.Contains(err.Error(), "panicked") {
+		t.Fatalf("err = %v, want a recovered panic error", err)
+	}
+	if res.ID == "" {
+		t.Fatalf("result %+v, want the id kept", res)
+	}
+	if got := fake.recorded(); !strings.Contains(got, "destroy:"+res.ID) {
+		t.Fatalf("calls = %q, want destroy attempted", got)
+	}
+}
+
+func TestRunCreateErrorWithIDDestroysIt(t *testing.T) {
+	fake := newFake()
+	fake.createErr = errBoom
+	fake.createID = "sbx-lost"
+	r := newRunner(t, Config{Provider: fake})
+	res, err := r.Run(context.Background(), Request{Argv: []string{"tool"}})
+	if !errors.Is(err, errBoom) {
+		t.Fatalf("err = %v", err)
+	}
+	if res.ID != "sbx-lost" || res.ExitCode != -1 {
+		t.Fatalf("result %+v", res)
+	}
+	if got := fake.recorded(); got != "create,destroy:sbx-lost" {
+		t.Fatalf("calls = %q, want create then destroy of the returned id", got)
+	}
+}
+
+func TestRunOverflowJoinsNonzeroExit(t *testing.T) {
+	fake := newFake()
+	fake.execFunc = func(_ context.Context, _ string, _ ExecRequest, stdout, _ io.Writer) (int, error) {
+		_, _ = io.WriteString(stdout, "12345")
+		return 3, nil
+	}
+	r := newRunner(t, Config{Provider: fake, MaxOutputBytes: 4})
+	res, err := r.Run(context.Background(), Request{Argv: []string{"tool"}})
+	if !errors.Is(err, ErrTooLarge) || !errors.Is(err, ErrExited) {
+		t.Fatalf("err = %v, want both ErrTooLarge and ErrExited", err)
+	}
+	if res.ExitCode != 3 {
+		t.Fatalf("exit = %d, want 3", res.ExitCode)
+	}
+}
+
+func TestRunFailedCollectClearsArtifacts(t *testing.T) {
+	fake := newFake()
+	fake.getBodies["good.txt"] = []byte("kept?")
+	r := newRunner(t, Config{Provider: fake})
+	res, err := r.Run(context.Background(), Request{Argv: []string{"tool"}, Outputs: []string{"good.txt", "missing.txt"}})
+	if err == nil {
+		t.Fatal("expected collect failure")
+	}
+	if len(res.Artifacts) != 0 {
+		t.Fatalf("artifacts %+v, want none after a failed collect", res.Artifacts)
+	}
+}
+
+func TestRunConcurrentStreamWrites(t *testing.T) {
+	fake := newFake()
+	fake.execFunc = func(_ context.Context, _ string, _ ExecRequest, stdout, _ io.Writer) (int, error) {
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 50 {
+					_, _ = io.WriteString(stdout, "ab")
+				}
+			}()
+		}
+		wg.Wait()
+		return 0, nil
+	}
+	r := newRunner(t, Config{Provider: fake})
+	res, err := r.Run(context.Background(), Request{Argv: []string{"tool"}})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(res.Stdout) != 400 {
+		t.Fatalf("stdout len = %d, want 400", len(res.Stdout))
+	}
+}
+
+func TestRunLimitExtremes(t *testing.T) {
+	t.Run("max int64 artifact cap collects", func(t *testing.T) {
+		fake := newFake()
+		fake.getBodies["out.bin"] = []byte("12345")
+		r := newRunner(t, Config{Provider: fake, MaxArtifactBytes: maxInt64})
+		res, err := r.Run(context.Background(), Request{Argv: []string{"tool"}, Outputs: []string{"out.bin"}})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if len(res.Artifacts) != 1 || string(res.Artifacts[0].Data) != "12345" {
+			t.Fatalf("artifacts %+v", res.Artifacts)
+		}
+	})
+	t.Run("huge bounds refuse a short TTL", func(t *testing.T) {
+		fake := newFake()
+		huge := time.Duration(maxInt64 / 2)
+		if _, err := NewRunner(Config{Provider: fake, Timeout: huge, CleanupTimeout: huge, TTL: time.Second}); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("err = %v, want ErrInvalid", err)
+		}
+	})
 }
 
 func TestRunConcurrentIsolated(t *testing.T) {
