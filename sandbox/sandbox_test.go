@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -946,6 +947,41 @@ func TestRunOverflowSurvivesTransportError(t *testing.T) {
 	}
 	if res.ExitCode != -1 {
 		t.Fatalf("exit = %d, want -1", res.ExitCode)
+	}
+}
+
+func TestRunConcurrentCallbackPanicRunsOnce(t *testing.T) {
+	fake := newFake()
+	fake.execFunc = func(_ context.Context, _ string, _ ExecRequest, stdout, stderr io.Writer) (int, error) {
+		var wg sync.WaitGroup
+		for range 25 {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_, _ = io.WriteString(stdout, "chunk")
+			}()
+			go func() {
+				defer wg.Done()
+				_, _ = io.WriteString(stderr, "chunk")
+			}()
+		}
+		wg.Wait()
+		return 0, nil
+	}
+	var calls int64
+	r := newRunner(t, Config{Provider: fake, OnOutput: func(Stream, []byte) {
+		atomic.AddInt64(&calls, 1)
+		panic("output boom")
+	}})
+	res, err := r.Run(context.Background(), Request{Argv: []string{"tool"}})
+	if err == nil || !strings.Contains(err.Error(), "output callback panicked") {
+		t.Fatalf("err = %v, want the callback panic", err)
+	}
+	if got := atomic.LoadInt64(&calls); got != 1 {
+		t.Fatalf("callback ran %d times, want exactly once before the panic stopped it", got)
+	}
+	if !strings.Contains(fake.recorded(), "destroy:"+res.ID) {
+		t.Fatalf("calls = %q, want destroy attempted", fake.recorded())
 	}
 }
 

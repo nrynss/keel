@@ -384,7 +384,12 @@ func (w *captureWriter) Write(p []byte) (int, error) {
 					w.cb.err = fmt.Errorf("sandbox: output callback panicked: %T", panicValue)
 				}
 			}()
-			w.onOutput(w.stream, bytes.Clone(p))
+			// A writer that passed the unlocked check before another
+			// goroutine panicked waits here. Recheck under the lock, so
+			// the callback never runs again after the first panic.
+			if w.cb.err == nil {
+				w.onOutput(w.stream, bytes.Clone(p))
+			}
 		}()
 		if err := w.cb.current(); err != nil {
 			return 0, err
