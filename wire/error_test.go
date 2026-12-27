@@ -3,10 +3,12 @@ package wire
 import (
 	"bytes"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -112,6 +114,13 @@ func TestWriteErrorGolden(t *testing.T) {
 }
 
 func TestWriteErrorRetryAfter(t *testing.T) {
+	maxInt := strconv.Itoa(math.MaxInt)
+	largestBelowPow63 := math.Nextafter(math.Exp2(63), 0)
+	largestBelowPow63Want := strconv.FormatInt(int64(largestBelowPow63), 10)
+	if math.MaxInt == math.MaxInt32 {
+		largestBelowPow63Want = maxInt
+	}
+
 	tests := []struct {
 		name   string
 		detail any
@@ -119,9 +128,19 @@ func TestWriteErrorRetryAfter(t *testing.T) {
 	}{
 		{"no detail", nil, "1"},
 		{"zero hint", retryDetail{}, "1"},
+		{"negative integer hint", retryDetail{RetryAfterSeconds: -5}, "1"},
+		{"negative large float hint", fractionalRetryDetail{RetryAfterSeconds: -1e30}, "1"},
 		{"fraction below one second", fractionalRetryDetail{RetryAfterSeconds: 0.4}, "1"},
+		{"small positive fraction rounds up", fractionalRetryDetail{RetryAfterSeconds: 0.1}, "1"},
+		{"fraction above one rounds up", fractionalRetryDetail{RetryAfterSeconds: 1.2}, "2"},
 		{"fraction rounds up", fractionalRetryDetail{RetryAfterSeconds: 12.5}, "13"},
 		{"fraction below one half rounds up", fractionalRetryDetail{RetryAfterSeconds: 12.4}, "13"},
+		{"normal integer hint", retryDetail{RetryAfterSeconds: 42}, "42"},
+		{"huge float 1e30 clamps", fractionalRetryDetail{RetryAfterSeconds: 1e30}, maxInt},
+		{"huge float 1e308 clamps", fractionalRetryDetail{RetryAfterSeconds: 1e308}, maxInt},
+		{"max float64 clamps", fractionalRetryDetail{RetryAfterSeconds: math.MaxFloat64}, maxInt},
+		{"exact 2^63 clamps", fractionalRetryDetail{RetryAfterSeconds: 9223372036854775808}, maxInt},
+		{"largest float64 below 2^63 converts", fractionalRetryDetail{RetryAfterSeconds: largestBelowPow63}, largestBelowPow63Want},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

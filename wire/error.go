@@ -29,8 +29,9 @@ type errorBody struct {
 // retrySeconds reads the retry hint out of an encoded detail object and
 // returns it in whole seconds, at least 1. The hint is the
 // retry_after_seconds member. A fraction rounds up, so the header never
-// promises a shorter wait than the detail reports. A detail without a
-// usable hint yields the 1 second floor.
+// promises a shorter wait than the detail reports. Values past math.MaxInt
+// clamp to math.MaxInt so the conversion cannot overflow. A detail without
+// a usable hint yields the 1 second floor.
 func retrySeconds(detail json.RawMessage) int {
 	var hint struct {
 		RetryAfter float64 `json:"retry_after_seconds"`
@@ -38,11 +39,14 @@ func retrySeconds(detail json.RawMessage) int {
 	if err := json.Unmarshal(detail, &hint); err != nil {
 		return 1
 	}
-	seconds := int(math.Ceil(hint.RetryAfter))
-	if seconds < 1 {
+	up := math.Ceil(hint.RetryAfter)
+	if math.IsNaN(up) || up <= 0 {
 		return 1
 	}
-	return seconds
+	if math.IsInf(up, 1) || up >= float64(math.MaxInt) {
+		return math.MaxInt
+	}
+	return int(up)
 }
 
 // WriteError writes the error envelope that every non-2xx JSON response
@@ -57,7 +61,8 @@ func retrySeconds(detail json.RawMessage) int {
 // no-store on every response. A 429 also sets Retry-After in whole
 // seconds, at least 1. The header takes the retry_after_seconds member of
 // detail, rounds a fraction up, and falls back to 1 when detail carries
-// no usable hint, so header and body never disagree.
+// no usable hint, so header and body never disagree. Values past
+// math.MaxInt clamp to math.MaxInt.
 //
 // A detail that fails to encode, or one that encodes to null, leaves the
 // body without the detail member. A failed detail encoding comes back as
