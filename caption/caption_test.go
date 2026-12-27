@@ -5,8 +5,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nrynss/keel/caption"
 )
@@ -174,5 +176,75 @@ func TestWriteError(t *testing.T) {
 	}
 	if err := caption.WebVTT(failWriter{}, cues); !errors.Is(err, errFail) {
 		t.Errorf("WebVTT error = %v, want errFail", err)
+	}
+}
+
+func TestGroupWrapLineLength(t *testing.T) {
+	// makeWords spaces words 100ms apart so every case stays inside one cue.
+	makeWords := func(texts ...string) []caption.Word {
+		words := make([]caption.Word, len(texts))
+		for i, text := range texts {
+			start := time.Duration(i) * 100 * time.Millisecond
+			words[i] = caption.Word{Text: text, Start: start, End: start + 100*time.Millisecond}
+		}
+		return words
+	}
+
+	cases := []struct {
+		name  string
+		texts []string
+		limit int
+		want  []string
+	}{
+		{
+			name:  "wrapped line fits exact limit",
+			texts: []string{"abcdef", "ghijk", "1234"},
+			limit: 10,
+			want:  []string{"abcdef", "ghijk 1234"},
+		},
+		{
+			name:  "multiple consecutive wraps",
+			texts: []string{"abcdef", "ghijk", "1234", "lmnop", "5678", "qrstu", "9012"},
+			limit: 10,
+			want:  []string{"abcdef", "ghijk 1234", "lmnop 5678", "qrstu 9012"},
+		},
+		{
+			name:  "exact full first line then exact wrapped line",
+			texts: []string{"1234567890", "12345", "6789"},
+			limit: 10,
+			want:  []string{"1234567890", "12345 6789"},
+		},
+		{
+			name:  "wrapped line one rune over limit wraps again",
+			texts: []string{"abcdef", "ghijk", "12345"},
+			limit: 10,
+			want:  []string{"abcdef", "ghijk", "12345"},
+		},
+		{
+			name:  "multibyte runes fit exact wrapped limit",
+			texts: []string{"héllo!", "cafés", "àbcd"},
+			limit: 10,
+			want:  []string{"héllo!", "cafés àbcd"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cues := caption.Group(makeWords(tc.texts...), caption.Config{
+				LineLength:  tc.limit,
+				MaxDuration: 5 * time.Second,
+			})
+			if len(cues) != 1 {
+				t.Fatalf("got %d cues, want 1: %#v", len(cues), cues)
+			}
+			if !slices.Equal(cues[0].Lines, tc.want) {
+				t.Fatalf("got lines %q, want %q", cues[0].Lines, tc.want)
+			}
+			for i, line := range cues[0].Lines {
+				if n := utf8.RuneCountInString(line); n > tc.limit {
+					t.Errorf("line %d %q has %d runes, limit is %d", i, line, n, tc.limit)
+				}
+			}
+		})
 	}
 }
