@@ -118,6 +118,7 @@ func Group(words []Word, cfg Config) []Cue {
 		}
 		if len(line) > 0 && lineLen+needed > limit {
 			closeLine()
+			needed = utf8.RuneCountInString(w.Text)
 		}
 		line = append(line, w.Text)
 		lineLen += needed
