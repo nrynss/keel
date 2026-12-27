@@ -2,9 +2,10 @@
 //
 // The package owns one schema, applied through the sqlite package's
 // migration runner, so the ledger records what ran and a second run changes
-// nothing. Reads go through the read pool and every write through the single
-// write connection, so concurrent jobs queue rather than race for the file
-// lock.
+// nothing. Reads go through the read pool and every write goes through the
+// single write connection. Concurrent writes coalesce into one transaction
+// and report completion only after Commit returns, so durability holds under
+// synchronous FULL.
 package sqlitestore
 
 import (
@@ -15,10 +16,14 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nrynss/keel/job"
 	"github.com/nrynss/keel/sqlite"
+	moderncsqlite "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // schemaNamespace is the migration ledger namespace this package owns. It
@@ -57,7 +62,10 @@ type Config struct {
 // Store is the job store over one database. Create it with Open, because the
 // zero value has no database. Store is safe for concurrent use.
 type Store struct {
-	db *sqlite.DB
+	db      *sqlite.DB
+	mu      sync.Mutex
+	writing bool
+	pending []*writeOp
 }
 
 // Open applies the job schema to cfg.DB and returns the store. The schema
@@ -84,50 +92,56 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 // Create stores rec. It records the job's identity, its lineage, its status
 // and its latest progress snapshot, so a racing read finds the record.
 func (s *Store) Create(ctx context.Context, rec job.Record) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("sqlitestore: create %s: %w", rec.ID, err)
+	}
 	progress, err := encodeProgress(rec.Progress)
 	if err != nil {
 		return fmt.Errorf("sqlitestore: create %s: %w", rec.ID, err)
 	}
-	_, err = s.db.Writer().ExecContext(ctx,
-		`INSERT INTO jobs (id, kind, status, attempt, parent_id, root_id, progress, result, error, error_code, error_detail, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		rec.ID, rec.Kind, string(rec.Status), rec.Attempt, rec.ParentID, rec.RootID,
-		progress, rec.Data, errorText(rec.Err), rec.Code, string(rec.Detail), rec.UpdatedAt.UnixNano())
-	if err != nil {
-		return fmt.Errorf("sqlitestore: create %s: %w", rec.ID, err)
-	}
-	return nil
+	op := newWriteOp(writeCreate, rec.ID, rec, progress, errorText(rec.Err), time.Time{})
+	_, err = s.enqueue(ctx, op)
+	return err
 }
 
 // Begin marks a queued record as running. It updates Status and UpdatedAt,
 // called once when the attempt starts, and reports ErrUnknownJob for an id it
 // does not hold.
 func (s *Store) Begin(ctx context.Context, rec job.Record) error {
-	return s.update(ctx, rec.ID,
-		`UPDATE jobs SET status = ?, updated_at = ? WHERE id = ?`,
-		string(rec.Status), rec.UpdatedAt.UnixNano(), rec.ID)
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("sqlitestore: update %s: %w", rec.ID, err)
+	}
+	op := newWriteOp(writeBegin, rec.ID, rec, "", "", time.Time{})
+	_, err := s.enqueue(ctx, op)
+	return err
 }
 
 // SetProgress records the job's latest progress snapshot. It reads ID,
 // Progress and UpdatedAt, and reports ErrUnknownJob for an id it does not
 // hold.
 func (s *Store) SetProgress(ctx context.Context, rec job.Record) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("sqlitestore: update %s: %w", rec.ID, err)
+	}
 	progress, err := encodeProgress(rec.Progress)
 	if err != nil {
 		return fmt.Errorf("sqlitestore: set progress %s: %w", rec.ID, err)
 	}
-	return s.update(ctx, rec.ID,
-		`UPDATE jobs SET progress = ?, updated_at = ? WHERE id = ?`,
-		progress, rec.UpdatedAt.UnixNano(), rec.ID)
+	op := newWriteOp(writeSetProgress, rec.ID, rec, progress, "", time.Time{})
+	_, err = s.enqueue(ctx, op)
+	return err
 }
 
 // Finish records the job's terminal state. It updates Status, Data, Err,
 // Code, Detail and UpdatedAt, keeps the Kind and lineage Create stored, and
 // reports ErrUnknownJob for an id it does not hold.
 func (s *Store) Finish(ctx context.Context, rec job.Record) error {
-	return s.update(ctx, rec.ID,
-		`UPDATE jobs SET status = ?, result = ?, error = ?, error_code = ?, error_detail = ?, updated_at = ? WHERE id = ?`,
-		string(rec.Status), rec.Data, errorText(rec.Err), rec.Code, string(rec.Detail), rec.UpdatedAt.UnixNano(), rec.ID)
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("sqlitestore: update %s: %w", rec.ID, err)
+	}
+	op := newWriteOp(writeFinish, rec.ID, rec, "", errorText(rec.Err), time.Time{})
+	_, err := s.enqueue(ctx, op)
+	return err
 }
 
 // Get returns the record stored under id. A missing row reports
@@ -176,34 +190,12 @@ func (s *Store) Attempts(ctx context.Context, id string) ([]job.Record, error) {
 // erase.Target maps that unknown-id answer to erase.ErrGone without
 // importing this package.
 func (s *Store) Delete(ctx context.Context, id string) error {
-	tx, err := s.db.BeginWrite(ctx)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("sqlitestore: delete %s: %w", id, err)
 	}
-	defer func() { _ = tx.Rollback() }() // a committed transaction rolls back to a no-op
-	var root string
-	if err := tx.QueryRowContext(ctx, `SELECT root_id FROM jobs WHERE id = ?`, id).Scan(&root); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("sqlitestore: delete %s: %w", id, job.ErrUnknownJob)
-		}
-		return fmt.Errorf("sqlitestore: delete %s: %w", id, err)
-	}
-	var active int
-	if err := tx.QueryRowContext(ctx,
-		`SELECT EXISTS (SELECT 1 FROM jobs WHERE root_id = ? AND status IN (?, ?))`,
-		root, string(job.StatusRunning), string(job.StatusQueued)).Scan(&active); err != nil {
-		return fmt.Errorf("sqlitestore: delete %s: %w", id, err)
-	}
-	if active != 0 {
-		return fmt.Errorf("sqlitestore: delete %s: %w", id, ErrChainActive)
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE root_id = ?`, root); err != nil {
-		return fmt.Errorf("sqlitestore: delete %s: %w", id, err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("sqlitestore: delete %s: %w", id, err)
-	}
-	return nil
+	op := newWriteOp(writeDelete, id, job.Record{}, "", "", time.Time{})
+	_, err := s.enqueue(ctx, op)
+	return err
 }
 
 // PruneFinished removes every attempt chain in which no row is running or
@@ -215,54 +207,354 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 // listing and one delete, never a scan in Go loops, so a periodic prune
 // costs the same as any other indexed pass.
 func (s *Store) PruneFinished(ctx context.Context, before time.Time) (int, error) {
-	tx, err := s.db.BeginWrite(ctx)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return 0, fmt.Errorf("sqlitestore: prune finished: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }() // a committed transaction rolls back to a no-op
-	// aged holds every chain whose newest row is terminal and older than
-	// the cutoff. The newest updated_at of a terminal chain is the finish
-	// moment, because Finish writes it last.
-	const aged = `SELECT root_id FROM jobs GROUP BY root_id
-		HAVING MAX(CASE WHEN status IN ('running', 'queued') THEN 1 ELSE 0 END) = 0
-		     AND MAX(updated_at) < ?`
-	var chains int
-	if err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM (`+aged+`)`, before.UnixNano()).Scan(&chains); err != nil {
-		return 0, fmt.Errorf("sqlitestore: prune finished: %w", err)
-	}
-	if chains == 0 {
-		if err := tx.Commit(); err != nil {
-			return 0, fmt.Errorf("sqlitestore: prune finished: %w", err)
-		}
-		return 0, nil
-	}
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM jobs WHERE root_id IN (`+aged+`)`, before.UnixNano()); err != nil {
-		return 0, fmt.Errorf("sqlitestore: prune finished: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("sqlitestore: prune finished: %w", err)
-	}
-	return chains, nil
+	op := newWriteOp(writePrune, "", job.Record{}, "", "", before)
+	return s.enqueue(ctx, op)
 }
 
-// update runs one write and classifies its row count. The rows affected
-// count is what tells "updated" from "was never there", which no error from
-// the driver distinguishes.
-func (s *Store) update(ctx context.Context, id, query string, args ...any) error {
-	res, err := s.db.Writer().ExecContext(ctx, query, args...)
+// writeKind identifies the SQL statement sequence a writeOp executes.
+type writeKind int8
+
+const (
+	writeCreate writeKind = iota
+	writeBegin
+	writeSetProgress
+	writeFinish
+	writeDelete
+	writePrune
+)
+
+// op states coordinate cancellation and leader handoff without storing a
+// context.Context inside writeOp.
+const (
+	stateQueued int32 = iota
+	stateRunning
+	stateElected
+	stateCanceled
+)
+
+// agedChainsSQL selects every chain whose newest row is terminal and older
+// than the cutoff. Finish writes updated_at last, so MAX(updated_at) is the
+// finish moment of a terminal chain.
+const agedChainsSQL = `SELECT root_id FROM jobs GROUP BY root_id
+	HAVING MAX(CASE WHEN status IN ('running', 'queued') THEN 1 ELSE 0 END) = 0
+	     AND MAX(updated_at) < ?`
+
+// writeOp holds one mutating request queued for a commit batch.
+// No context.Context is stored here. Each caller watches its own context and
+// coordinates through state.
+type writeOp struct {
+	kind    writeKind
+	id      string
+	rec     job.Record
+	prog    string
+	errText string
+	before  time.Time
+
+	state   atomic.Int32
+	done    chan struct{}
+	elected chan struct{}
+
+	// count and err are written by the leader before closing done.
+	count int
+	err   error
+}
+
+// newWriteOp builds a queued writeOp with pre-encoded fields so caller code
+// never runs inside the leader's transaction.
+func newWriteOp(kind writeKind, id string, rec job.Record, prog, errText string, before time.Time) *writeOp {
+	return &writeOp{
+		kind:    kind,
+		id:      id,
+		rec:     rec,
+		prog:    prog,
+		errText: errText,
+		before:  before,
+		done:    make(chan struct{}),
+		elected: make(chan struct{}),
+	}
+}
+
+// enqueue submits op to the single-writer group commit queue and waits for
+// its outcome. When no leader is active, the caller becomes the leader and
+// drains the current queue itself.
+func (s *Store) enqueue(ctx context.Context, op *writeOp) (int, error) {
+	s.mu.Lock()
+	if !s.writing {
+		s.writing = true
+		s.mu.Unlock()
+		s.drain(ctx, op)
+		return op.count, op.err
+	}
+	s.pending = append(s.pending, op)
+	s.mu.Unlock()
+
+	select {
+	case <-op.done:
+		return op.count, op.err
+	case <-op.elected:
+		s.drain(ctx, op)
+		return op.count, op.err
+	case <-ctx.Done():
+		if op.state.CompareAndSwap(stateQueued, stateCanceled) {
+			s.removePending(op)
+			return 0, wrapOpError(op, ctx.Err())
+		}
+		select {
+		case <-op.done:
+			return op.count, op.err
+		case <-op.elected:
+			s.drain(ctx, op)
+			return op.count, op.err
+		}
+	}
+}
+
+// removePending drops op from s.pending when it has not been claimed yet.
+func (s *Store) removePending(op *writeOp) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, p := range s.pending {
+		if p == op {
+			copy(s.pending[i:], s.pending[i+1:])
+			s.pending[len(s.pending)-1] = nil
+			s.pending = s.pending[:len(s.pending)-1]
+			return
+		}
+	}
+}
+
+// drain commits leaderOp together with every queued follower in one
+// transaction, then hands leadership to the next live follower.
+func (s *Store) drain(leaderCtx context.Context, leaderOp *writeOp) {
+	if err := leaderCtx.Err(); err != nil {
+		leaderOp.err = wrapOpError(leaderOp, err)
+		close(leaderOp.done)
+		s.handOff()
+		return
+	}
+
+	s.mu.Lock()
+	batch := s.pending
+	s.pending = nil
+	s.mu.Unlock()
+
+	live := make([]*writeOp, 1, 1+len(batch))
+	live[0] = leaderOp
+	for _, op := range batch {
+		if op.state.Load() == stateCanceled {
+			close(op.done)
+			continue
+		}
+		live = append(live, op)
+	}
+
+	s.execBatch(leaderCtx, leaderOp, live)
+	s.handOff()
+}
+
+// handOff passes leadership to the first live follower in s.pending, or
+// clears s.writing when no live follower remains.
+func (s *Store) handOff() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := 0; i < len(s.pending); i++ {
+		next := s.pending[i]
+		s.pending[i] = nil
+		if next.state.CompareAndSwap(stateQueued, stateElected) {
+			s.pending = s.pending[i+1:]
+			if len(s.pending) == 0 {
+				s.pending = nil
+			}
+			close(next.elected)
+			return
+		}
+	}
+	s.pending = nil
+	s.writing = false
+}
+
+// execBatch runs live inside one BEGIN IMMEDIATE transaction and closes each
+// op.done channel only after Commit or Rollback returns.
+func (s *Store) execBatch(leaderCtx context.Context, leaderOp *writeOp, live []*writeOp) {
+	// Registered before tx.Rollback so LIFO order rolls back or commits
+	// before any waiting caller wakes.
+	defer func() {
+		for _, op := range live {
+			close(op.done)
+		}
+	}()
+
+	txCtx := context.Background()
+	if len(live) == 1 {
+		txCtx = leaderCtx
+	}
+
+	tx, err := s.db.BeginWrite(txCtx)
 	if err != nil {
-		return fmt.Errorf("sqlitestore: update %s: %w", id, err)
+		for _, op := range live {
+			if op == leaderOp || op.state.CompareAndSwap(stateQueued, stateRunning) {
+				op.err = wrapOpError(op, err)
+			}
+		}
+		return
+	}
+	defer func() { _ = tx.Rollback() }() // a committed transaction rolls back to a no-op
+
+	pendingCommit := make([]*writeOp, 0, len(live))
+	for i, op := range live {
+		if op == leaderOp {
+			if err := leaderCtx.Err(); err != nil {
+				op.err = wrapOpError(op, err)
+				continue
+			}
+		} else if !op.state.CompareAndSwap(stateQueued, stateRunning) {
+			continue
+		}
+
+		count, logical, err := execOp(txCtx, tx, op)
+		if err != nil {
+			if logical {
+				op.err = wrapOpError(op, err)
+				continue
+			}
+			op.err = wrapOpError(op, err)
+			for _, prior := range pendingCommit {
+				prior.err = wrapOpError(prior, err)
+			}
+			for _, rem := range live[i+1:] {
+				if rem.state.CompareAndSwap(stateQueued, stateRunning) {
+					rem.err = wrapOpError(rem, err)
+				}
+			}
+			return
+		}
+		op.count = count
+		pendingCommit = append(pendingCommit, op)
+	}
+
+	if len(pendingCommit) == 0 {
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		for _, op := range pendingCommit {
+			op.err = wrapOpError(op, err)
+		}
+	}
+}
+
+// execOp runs one writeOp against tx. It returns logical=true when the error
+// belongs to this operation alone and leaves tx usable for sibling writes.
+func execOp(ctx context.Context, tx *sql.Tx, op *writeOp) (int, bool, error) {
+	switch op.kind {
+	case writeCreate:
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO jobs (id, kind, status, attempt, parent_id, root_id, progress, result, error, error_code, error_detail, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			op.rec.ID, op.rec.Kind, string(op.rec.Status), op.rec.Attempt, op.rec.ParentID, op.rec.RootID,
+			op.prog, op.rec.Data, op.errText, op.rec.Code, string(op.rec.Detail), op.rec.UpdatedAt.UnixNano())
+		if err != nil {
+			return 0, isConstraintError(err), err
+		}
+		return 0, false, nil
+
+	case writeBegin:
+		return execUpdate(ctx, tx,
+			`UPDATE jobs SET status = ?, updated_at = ? WHERE id = ?`,
+			string(op.rec.Status), op.rec.UpdatedAt.UnixNano(), op.rec.ID)
+
+	case writeSetProgress:
+		return execUpdate(ctx, tx,
+			`UPDATE jobs SET progress = ?, updated_at = ? WHERE id = ?`,
+			op.prog, op.rec.UpdatedAt.UnixNano(), op.rec.ID)
+
+	case writeFinish:
+		return execUpdate(ctx, tx,
+			`UPDATE jobs SET status = ?, result = ?, error = ?, error_code = ?, error_detail = ?, updated_at = ? WHERE id = ?`,
+			string(op.rec.Status), op.rec.Data, op.errText, op.rec.Code, string(op.rec.Detail), op.rec.UpdatedAt.UnixNano(), op.rec.ID)
+
+	case writeDelete:
+		var root string
+		if err := tx.QueryRowContext(ctx, `SELECT root_id FROM jobs WHERE id = ?`, op.id).Scan(&root); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return 0, true, job.ErrUnknownJob
+			}
+			return 0, false, err
+		}
+		var active int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT EXISTS (SELECT 1 FROM jobs WHERE root_id = ? AND status IN (?, ?))`,
+			root, string(job.StatusRunning), string(job.StatusQueued)).Scan(&active); err != nil {
+			return 0, false, err
+		}
+		if active != 0 {
+			return 0, true, ErrChainActive
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE root_id = ?`, root); err != nil {
+			return 0, false, err
+		}
+		return 0, false, nil
+
+	case writePrune:
+		cutoff := op.before.UnixNano()
+		var chains int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM (`+agedChainsSQL+`)`, cutoff).Scan(&chains); err != nil {
+			return 0, false, err
+		}
+		if chains == 0 {
+			return 0, false, nil
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM jobs WHERE root_id IN (`+agedChainsSQL+`)`, cutoff); err != nil {
+			return 0, false, err
+		}
+		return chains, false, nil
+
+	default:
+		return 0, false, ErrInvalid
+	}
+}
+
+// execUpdate runs one update and treats zero affected rows as ErrUnknownJob.
+func execUpdate(ctx context.Context, tx *sql.Tx, query string, args ...any) (int, bool, error) {
+	res, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, isConstraintError(err), err
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("sqlitestore: update %s: %w", id, err)
+		return 0, false, err
 	}
 	if n == 0 {
-		return fmt.Errorf("sqlitestore: update %s: %w", id, job.ErrUnknownJob)
+		return 0, true, job.ErrUnknownJob
 	}
-	return nil
+	return 0, false, nil
+}
+
+// isConstraintError reports whether err carries SQLite primary code
+// SQLITE_CONSTRAINT. Extended codes keep the primary code in the low byte.
+func isConstraintError(err error) bool {
+	var driverErr *moderncsqlite.Error
+	return errors.As(err, &driverErr) && driverErr.Code()&0xff == sqlite3.SQLITE_CONSTRAINT
+}
+
+// wrapOpError attaches the method prefix to err.
+func wrapOpError(op *writeOp, err error) error {
+	switch op.kind {
+	case writeCreate:
+		return fmt.Errorf("sqlitestore: create %s: %w", op.id, err)
+	case writeBegin, writeSetProgress, writeFinish:
+		return fmt.Errorf("sqlitestore: update %s: %w", op.id, err)
+	case writeDelete:
+		return fmt.Errorf("sqlitestore: delete %s: %w", op.id, err)
+	case writePrune:
+		return fmt.Errorf("sqlitestore: prune finished: %w", err)
+	default:
+		return fmt.Errorf("sqlitestore: write: %w", err)
+	}
 }
 
 // rowScanner is the Scan subset shared by *sql.Row and *sql.Rows, so one
