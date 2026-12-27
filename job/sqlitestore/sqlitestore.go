@@ -63,13 +63,19 @@ type Config struct {
 	Namespace string
 }
 
-// Store is the job store over one database. Create it with Open, because the
-// zero value has no database. Store is safe for concurrent use.
-type Store struct {
-	db      *sqlite.DB
+// writeQueue holds the single-writer batch state behind a pointer so Store
+// stays comparable.
+type writeQueue struct {
 	mu      sync.Mutex
 	writing bool
 	pending []*writeOp
+}
+
+// Store is the job store over one database. Create it with Open, because the
+// zero value has no database. Store is safe for concurrent use.
+type Store struct {
+	db    *sqlite.DB
+	queue *writeQueue
 }
 
 // Open applies the job schema to cfg.DB and returns the store. The schema
@@ -90,7 +96,7 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	if err := sqlite.Migrate(ctx, cfg.DB, namespace, schema); err != nil {
 		return nil, fmt.Errorf("sqlitestore: open: %w", err)
 	}
-	return &Store{db: cfg.DB}, nil
+	return &Store{db: cfg.DB, queue: &writeQueue{}}, nil
 }
 
 // Create stores rec. It records the job's identity, its lineage, its status
@@ -285,15 +291,15 @@ func newWriteOp(kind writeKind, id string, rec job.Record, prog, errText string,
 // its outcome. When no leader is active, the caller becomes the leader and
 // drains the current queue itself.
 func (s *Store) enqueue(ctx context.Context, op *writeOp) (int, error) {
-	s.mu.Lock()
-	if !s.writing {
-		s.writing = true
-		s.mu.Unlock()
+	s.queue.mu.Lock()
+	if !s.queue.writing {
+		s.queue.writing = true
+		s.queue.mu.Unlock()
 		s.drain(ctx, op)
 		return op.count, op.err
 	}
-	s.pending = append(s.pending, op)
-	s.mu.Unlock()
+	s.queue.pending = append(s.queue.pending, op)
+	s.queue.mu.Unlock()
 
 	select {
 	case <-op.done:
@@ -316,15 +322,15 @@ func (s *Store) enqueue(ctx context.Context, op *writeOp) (int, error) {
 	}
 }
 
-// removePending drops op from s.pending when it has not been claimed yet.
+// removePending drops op from s.queue.pending when it has not been claimed yet.
 func (s *Store) removePending(op *writeOp) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i, p := range s.pending {
+	s.queue.mu.Lock()
+	defer s.queue.mu.Unlock()
+	for i, p := range s.queue.pending {
 		if p == op {
-			copy(s.pending[i:], s.pending[i+1:])
-			s.pending[len(s.pending)-1] = nil
-			s.pending = s.pending[:len(s.pending)-1]
+			copy(s.queue.pending[i:], s.queue.pending[i+1:])
+			s.queue.pending[len(s.queue.pending)-1] = nil
+			s.queue.pending = s.queue.pending[:len(s.queue.pending)-1]
 			return
 		}
 	}
@@ -333,7 +339,7 @@ func (s *Store) removePending(op *writeOp) {
 // drain commits leaderOp together with every queued follower in one
 // transaction, then hands leadership to the next live follower.
 func (s *Store) drain(leaderCtx context.Context, leaderOp *writeOp) {
-	// Defer handOff so a panic never leaves s.writing stuck true.
+	// Defer handOff so a panic never leaves s.queue.writing stuck true.
 	defer s.handOff()
 
 	if err := leaderCtx.Err(); err != nil {
@@ -342,10 +348,10 @@ func (s *Store) drain(leaderCtx context.Context, leaderOp *writeOp) {
 		return
 	}
 
-	s.mu.Lock()
-	batch := s.pending
-	s.pending = nil
-	s.mu.Unlock()
+	s.queue.mu.Lock()
+	batch := s.queue.pending
+	s.queue.pending = nil
+	s.queue.mu.Unlock()
 
 	live := make([]*writeOp, 1, 1+len(batch))
 	live[0] = leaderOp
@@ -360,25 +366,25 @@ func (s *Store) drain(leaderCtx context.Context, leaderOp *writeOp) {
 	s.execBatch(leaderCtx, leaderOp, live)
 }
 
-// handOff passes leadership to the first live follower in s.pending, or
-// clears s.writing when no live follower remains.
+// handOff passes leadership to the first live follower in s.queue.pending, or
+// clears s.queue.writing when no live follower remains.
 func (s *Store) handOff() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i := 0; i < len(s.pending); i++ {
-		next := s.pending[i]
-		s.pending[i] = nil
+	s.queue.mu.Lock()
+	defer s.queue.mu.Unlock()
+	for i := 0; i < len(s.queue.pending); i++ {
+		next := s.queue.pending[i]
+		s.queue.pending[i] = nil
 		if next.state.CompareAndSwap(stateQueued, stateElected) {
-			s.pending = s.pending[i+1:]
-			if len(s.pending) == 0 {
-				s.pending = nil
+			s.queue.pending = s.queue.pending[i+1:]
+			if len(s.queue.pending) == 0 {
+				s.queue.pending = nil
 			}
 			close(next.elected)
 			return
 		}
 	}
-	s.pending = nil
-	s.writing = false
+	s.queue.pending = nil
+	s.queue.writing = false
 }
 
 // execBatch runs live inside one BEGIN IMMEDIATE transaction and closes each

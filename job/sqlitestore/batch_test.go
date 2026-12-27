@@ -75,15 +75,15 @@ func newRunning(id, kind string, at time.Time) job.Record {
 }
 
 func (s *Store) isWriting() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.writing
+	s.queue.mu.Lock()
+	defer s.queue.mu.Unlock()
+	return s.queue.writing
 }
 
 func (s *Store) pendingLen() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.pending)
+	s.queue.mu.Lock()
+	defer s.queue.mu.Unlock()
+	return len(s.queue.pending)
 }
 
 func waitFor(t *testing.T, desc string, cond func() bool) {
@@ -1029,5 +1029,17 @@ func BenchmarkConcurrentCreate(b *testing.B) {
 				b.ReportMetric(float64(b.N)/elapsed, "ops/s")
 			}
 		})
+	}
+}
+
+func TestStoreIsComparable(t *testing.T) {
+	s1, _, _ := openBatchStore(t, 0)
+	s2, _, _ := openBatchStore(t, 0)
+	if *s1 == *s2 {
+		t.Fatal("distinct open stores compared equal")
+	}
+	copy1 := *s1
+	if *s1 != copy1 {
+		t.Fatal("store copy did not compare equal to itself")
 	}
 }
