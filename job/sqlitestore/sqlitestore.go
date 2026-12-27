@@ -49,6 +49,10 @@ var ErrInvalid = errors.New("sqlitestore: invalid config")
 // cutoff, once their newest row is terminal and old enough.
 var ErrChainActive = errors.New("sqlitestore: job chain is still active")
 
+// errBatchAborted is returned to callers when a commit batch unwinds before
+// completing normally.
+var errBatchAborted = errors.New("sqlitestore: batch aborted")
+
 // Config configures Open.
 type Config struct {
 	// DB is the open database the store writes through. It must not be
@@ -329,10 +333,12 @@ func (s *Store) removePending(op *writeOp) {
 // drain commits leaderOp together with every queued follower in one
 // transaction, then hands leadership to the next live follower.
 func (s *Store) drain(leaderCtx context.Context, leaderOp *writeOp) {
+	// Defer handOff so a panic never leaves s.writing stuck true.
+	defer s.handOff()
+
 	if err := leaderCtx.Err(); err != nil {
-		leaderOp.err = wrapOpError(leaderOp, err)
+		failOp(leaderOp, err)
 		close(leaderOp.done)
-		s.handOff()
 		return
 	}
 
@@ -352,7 +358,6 @@ func (s *Store) drain(leaderCtx context.Context, leaderOp *writeOp) {
 	}
 
 	s.execBatch(leaderCtx, leaderOp, live)
-	s.handOff()
 }
 
 // handOff passes leadership to the first live follower in s.pending, or
@@ -379,9 +384,29 @@ func (s *Store) handOff() {
 // execBatch runs live inside one BEGIN IMMEDIATE transaction and closes each
 // op.done channel only after Commit or Rollback returns.
 func (s *Store) execBatch(leaderCtx context.Context, leaderOp *writeOp, live []*writeOp) {
+	completed := false
+	var pendingCommit []*writeOp
+	var dirtyLogical []*writeOp
+
 	// Registered before tx.Rollback so LIFO order rolls back or commits
-	// before any waiting caller wakes.
+	// before failing aborted ops and waking waiting callers.
 	defer func() {
+		if !completed {
+			for _, prior := range pendingCommit {
+				failOp(prior, errBatchAborted)
+			}
+			for _, dirty := range dirtyLogical {
+				failOp(dirty, errBatchAborted)
+			}
+			for _, op := range live {
+				owned := op == leaderOp ||
+					op.state.CompareAndSwap(stateQueued, stateRunning) ||
+					op.state.Load() == stateRunning
+				if owned && op.err == nil {
+					failOp(op, errBatchAborted)
+				}
+			}
+		}
 		for _, op := range live {
 			close(op.done)
 		}
@@ -396,18 +421,19 @@ func (s *Store) execBatch(leaderCtx context.Context, leaderOp *writeOp, live []*
 	if err != nil {
 		for _, op := range live {
 			if op == leaderOp || op.state.CompareAndSwap(stateQueued, stateRunning) {
-				op.err = wrapOpError(op, err)
+				failOp(op, err)
 			}
 		}
+		completed = true
 		return
 	}
 	defer func() { _ = tx.Rollback() }() // a committed transaction rolls back to a no-op
 
-	pendingCommit := make([]*writeOp, 0, len(live))
+	pendingCommit = make([]*writeOp, 0, len(live))
 	for i, op := range live {
 		if op == leaderOp {
 			if err := leaderCtx.Err(); err != nil {
-				op.err = wrapOpError(op, err)
+				failOp(op, err)
 				continue
 			}
 		} else if !op.state.CompareAndSwap(stateQueued, stateRunning) {
@@ -418,17 +444,26 @@ func (s *Store) execBatch(leaderCtx context.Context, leaderOp *writeOp, live []*
 		if err != nil {
 			if logical {
 				op.err = wrapOpError(op, err)
+				// A logical error after uncommitted writes may reflect
+				// those writes, so overwrite it if the batch rolls back.
+				if len(pendingCommit) > 0 {
+					dirtyLogical = append(dirtyLogical, op)
+				}
 				continue
 			}
-			op.err = wrapOpError(op, err)
+			failOp(op, err)
 			for _, prior := range pendingCommit {
-				prior.err = wrapOpError(prior, err)
+				failOp(prior, err)
+			}
+			for _, dirty := range dirtyLogical {
+				failOp(dirty, err)
 			}
 			for _, rem := range live[i+1:] {
 				if rem.state.CompareAndSwap(stateQueued, stateRunning) {
-					rem.err = wrapOpError(rem, err)
+					failOp(rem, err)
 				}
 			}
+			completed = true
 			return
 		}
 		op.count = count
@@ -436,13 +471,24 @@ func (s *Store) execBatch(leaderCtx context.Context, leaderOp *writeOp, live []*
 	}
 
 	if len(pendingCommit) == 0 {
+		completed = true
 		return
 	}
 	if err := tx.Commit(); err != nil {
-		for _, op := range pendingCommit {
-			op.err = wrapOpError(op, err)
+		for _, prior := range pendingCommit {
+			failOp(prior, err)
+		}
+		for _, dirty := range dirtyLogical {
+			failOp(dirty, err)
 		}
 	}
+	completed = true
+}
+
+// failOp clears any uncommitted count and records the wrapped error on op.
+func failOp(op *writeOp, err error) {
+	op.count = 0
+	op.err = wrapOpError(op, err)
 }
 
 // execOp runs one writeOp against tx. It returns logical=true when the error

@@ -1,6 +1,7 @@
 package sqlitestore
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -701,6 +702,286 @@ func TestGroupCommitPreCanceledAndInvalidInputs(t *testing.T) {
 	}
 	if store.isWriting() {
 		t.Error("store.writing remained true after upfront errors")
+	}
+}
+
+// panicOnThirdErrCtx returns nil for Create (call 1) and drain (call 2),
+// then panics inside execBatch (call 3).
+type panicOnThirdErrCtx struct {
+	context.Context
+	calls atomic.Int32
+}
+
+func (c *panicOnThirdErrCtx) Err() error {
+	if c.calls.Add(1) == 3 {
+		panic("injected panic inside execBatch")
+	}
+	return c.Context.Err()
+}
+
+// setMaxPages caps the database page count so a large row triggers SQLITE_FULL
+// inside a shared batch transaction.
+func setMaxPages(t *testing.T, db *sqlite.DB, maxPages int) {
+	t.Helper()
+	var pages int
+	if err := db.Writer().QueryRowContext(t.Context(), `PRAGMA page_count`).Scan(&pages); err != nil {
+		t.Fatalf("PRAGMA page_count: %v", err)
+	}
+	limit := pages + maxPages
+	if _, err := db.Writer().ExecContext(t.Context(), fmt.Sprintf(`PRAGMA max_page_count = %d`, limit)); err != nil {
+		t.Fatalf("PRAGMA max_page_count = %d: %v", limit, err)
+	}
+}
+
+// enqueueWithLeader queues fns in order behind a blocked leader and releases
+// blocker once all followers are waiting.
+func enqueueWithLeader(t *testing.T, store *Store, blocker *sqlite.DB, now time.Time, fns ...func()) error {
+	t.Helper()
+	tx, err := blocker.BeginWrite(t.Context())
+	if err != nil {
+		t.Fatalf("blocker BeginWrite: %v", err)
+	}
+	released := false
+	defer func() {
+		if !released {
+			_ = tx.Rollback() // release lock if test fails early
+		}
+	}()
+
+	var wg sync.WaitGroup
+	var leaderErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		leaderErr = store.Create(t.Context(), newRunning("leader", "batch", now))
+	}()
+	waitFor(t, "leader blocked", store.isWriting)
+
+	// Enqueue sequentially so statement order inside the follower batch is
+	// deterministic.
+	for i, fn := range fns {
+		want := i + 1
+		wg.Add(1)
+		go func(f func()) {
+			defer wg.Done()
+			f()
+		}(fn)
+		waitFor(t, fmt.Sprintf("follower %d queued", want), func() bool {
+			return store.pendingLen() == want
+		})
+	}
+
+	released = true
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("blocker Rollback: %v", err)
+	}
+	wg.Wait()
+	return leaderErr
+}
+
+// TestGroupCommitRollbackResetsPruneCount verifies that a mid-batch engine
+// fault resets PruneFinished's count to zero while leaving aged rows on disk.
+func TestGroupCommitRollbackResetsPruneCount(t *testing.T) {
+	store, db, path := openBatchStore(t, 5*time.Second)
+	blocker := openTestDB(t, path, 5*time.Second)
+	old := time.Unix(1700000000, 0)
+	cutoff := time.Unix(1700000500, 0)
+	now := time.Unix(1700001000, 0)
+
+	for _, id := range []string{"aged-1", "aged-2"} {
+		rec := newRunning(id, "prune", old)
+		rec.Status = job.StatusDone
+		if err := store.Create(t.Context(), rec); err != nil {
+			t.Fatalf("seed Create %s: %v", id, err)
+		}
+	}
+	setMaxPages(t, db, 1)
+
+	huge := newRunning("huge-1", "prune", now)
+	huge.Data = bytes.Repeat([]byte("x"), 64*1024)
+	var pruneCount int
+	var pruneErr, hugeErr error
+	leaderErr := enqueueWithLeader(t, store, blocker, now,
+		func() { pruneCount, pruneErr = store.PruneFinished(t.Context(), cutoff) },
+		func() { hugeErr = store.Create(t.Context(), huge) },
+	)
+
+	if leaderErr != nil {
+		t.Fatalf("leader Create: %v", leaderErr)
+	}
+	if hugeErr == nil {
+		t.Fatal("huge Create succeeded, want SQLITE_FULL")
+	}
+	if pruneErr == nil || pruneCount != 0 {
+		t.Fatalf("PruneFinished = (%d, %v), want (0, non-nil)", pruneCount, pruneErr)
+	}
+
+	fresh := openFreshStore(t, path)
+	for _, id := range []string{"aged-1", "aged-2"} {
+		if _, err := fresh.Get(t.Context(), id); err != nil {
+			t.Errorf("fresh Get %s: %v, want row preserved", id, err)
+		}
+	}
+}
+
+// TestGroupCommitRollbackOverwritesDirtyDeleteUnknown verifies that a dirty
+// ErrUnknownJob observed after an uncommitted Delete is overwritten when a
+// later engine fault rolls back the batch.
+func TestGroupCommitRollbackOverwritesDirtyDeleteUnknown(t *testing.T) {
+	store, db, path := openBatchStore(t, 5*time.Second)
+	blocker := openTestDB(t, path, 5*time.Second)
+	now := time.Unix(1700001000, 0)
+
+	done := newRunning("done-1", "del", now)
+	done.Status = job.StatusDone
+	if err := store.Create(t.Context(), done); err != nil {
+		t.Fatalf("seed Create done-1: %v", err)
+	}
+	setMaxPages(t, db, 1)
+
+	huge := newRunning("huge-1", "del", now)
+	huge.Data = bytes.Repeat([]byte("x"), 64*1024)
+	var del1Err, del2Err, hugeErr error
+	leaderErr := enqueueWithLeader(t, store, blocker, now,
+		func() { del1Err = store.Delete(t.Context(), "done-1") },
+		func() { del2Err = store.Delete(t.Context(), "done-1") },
+		func() { hugeErr = store.Create(t.Context(), huge) },
+	)
+
+	if leaderErr != nil {
+		t.Fatalf("leader Create: %v", leaderErr)
+	}
+	if del1Err == nil || hugeErr == nil {
+		t.Fatalf("del1=%v huge=%v, want both failed", del1Err, hugeErr)
+	}
+	if del2Err == nil || errors.Is(del2Err, job.ErrUnknownJob) {
+		t.Fatalf("del2 err = %v, want engine error rather than dirty ErrUnknownJob", del2Err)
+	}
+
+	fresh := openFreshStore(t, path)
+	if _, err := fresh.Get(t.Context(), "done-1"); err != nil {
+		t.Errorf("fresh Get done-1: %v, want row preserved", err)
+	}
+}
+
+// TestGroupCommitRollbackOverwritesDirtyCreateConstraint verifies that a dirty
+// constraint error observed after an uncommitted Create is overwritten when a
+// later engine fault rolls back the batch.
+func TestGroupCommitRollbackOverwritesDirtyCreateConstraint(t *testing.T) {
+	store, db, path := openBatchStore(t, 5*time.Second)
+	blocker := openTestDB(t, path, 5*time.Second)
+	now := time.Unix(1700001000, 0)
+
+	setMaxPages(t, db, 1)
+
+	huge := newRunning("huge-1", "create", now)
+	huge.Data = bytes.Repeat([]byte("x"), 64*1024)
+	var c1Err, c2Err, hugeErr error
+	leaderErr := enqueueWithLeader(t, store, blocker, now,
+		func() { c1Err = store.Create(t.Context(), newRunning("ghost-1", "create", now)) },
+		func() { c2Err = store.Create(t.Context(), newRunning("ghost-1", "create", now)) },
+		func() { hugeErr = store.Create(t.Context(), huge) },
+	)
+
+	if leaderErr != nil {
+		t.Fatalf("leader Create: %v", leaderErr)
+	}
+	if c1Err == nil || hugeErr == nil {
+		t.Fatalf("c1=%v huge=%v, want both failed", c1Err, hugeErr)
+	}
+	if c2Err == nil || isConstraintError(c2Err) {
+		t.Fatalf("c2 err = %v, want engine error rather than dirty SQLITE_CONSTRAINT", c2Err)
+	}
+
+	fresh := openFreshStore(t, path)
+	if _, err := fresh.Get(t.Context(), "ghost-1"); !errors.Is(err, job.ErrUnknownJob) {
+		t.Errorf("fresh Get ghost-1 = %v, want ErrUnknownJob", err)
+	}
+}
+
+// TestGroupCommitPanicRollsBackAndHandsOff verifies that a panic inside
+// execBatch fails waiting siblings instead of returning nil and clears
+// writing state so later writes proceed.
+func TestGroupCommitPanicRollsBackAndHandsOff(t *testing.T) {
+	store, _, path := openBatchStore(t, 5*time.Second)
+	blocker := openTestDB(t, path, 5*time.Second)
+	now := time.Unix(1700000000, 0)
+
+	tx, err := blocker.BeginWrite(t.Context())
+	if err != nil {
+		t.Fatalf("blocker BeginWrite: %v", err)
+	}
+	released := false
+	defer func() {
+		if !released {
+			_ = tx.Rollback() // release lock if test fails early
+		}
+	}()
+
+	var wg sync.WaitGroup
+	var l1Err error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		l1Err = store.Create(t.Context(), newRunning("l1-setup", "panic", now))
+	}()
+	waitFor(t, "l1 blocked", store.isWriting)
+
+	pCtx := &panicOnThirdErrCtx{Context: t.Context()}
+	panicked := make(chan any, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer func() {
+			panicked <- recover()
+		}()
+		_ = store.Create(pCtx, newRunning("panic-leader", "panic", now)) // panic is asserted below
+	}()
+	waitFor(t, "panicking leader queued", func() bool {
+		return store.pendingLen() == 1
+	})
+
+	var siblingErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		siblingErr = store.Create(t.Context(), newRunning("f1-sibling", "panic", now))
+	}()
+	waitFor(t, "sibling queued", func() bool {
+		return store.pendingLen() == 2
+	})
+
+	released = true
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("blocker Rollback: %v", err)
+	}
+	wg.Wait()
+
+	if l1Err != nil {
+		t.Fatalf("l1 Create: %v", l1Err)
+	}
+	if p := <-panicked; p == nil {
+		t.Fatal("expected panic inside execBatch, got nil")
+	}
+	if !errors.Is(siblingErr, errBatchAborted) {
+		t.Fatalf("sibling err = %v, want errBatchAborted", siblingErr)
+	}
+	if store.isWriting() {
+		t.Fatal("store.writing remained true after panic")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := store.Create(ctx, newRunning("after-panic", "panic", now)); err != nil {
+		t.Fatalf("Create after panic: %v", err)
+	}
+
+	fresh := openFreshStore(t, path)
+	if _, err := fresh.Get(t.Context(), "f1-sibling"); !errors.Is(err, job.ErrUnknownJob) {
+		t.Errorf("fresh Get f1-sibling = %v, want ErrUnknownJob", err)
+	}
+	if _, err := fresh.Get(t.Context(), "after-panic"); err != nil {
+		t.Errorf("fresh Get after-panic: %v", err)
 	}
 }
 
