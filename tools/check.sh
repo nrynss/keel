@@ -78,44 +78,46 @@ consumer_re='thutapi|ajilamu|reprise|dev-diary'
 # and numbered notes about invariants or rounds.
 plan_re='\bT[0-9]+(\.[0-9]+)?[a-z]?\b|\bP[0-9]+\b|plan\.md|project\.md|handoff\.md|§|invariant [0-9]+|round[0-9]+'
 
-# A commit carries the index, not the working tree. Check 1 and the two content
-# scans therefore read a copy of the tracked files at their index bytes. They
-# judge nothing else: not the worktree copies, and not the gitignored probe
-# files the worktree happens to hold.
-index_copy=$(mktemp -d)
+# Every scratch file lives in this directory, so one trap removes them all.
+scratch=$(mktemp -d)
 api_tmp=
-trap 'rm -rf "$index_copy" "$api_tmp"' EXIT
-git checkout-index -a --prefix="$index_copy/" || fail setup "the tracked files could not be copied"
+trap 'rm -rf "$scratch" "$api_tmp"' EXIT
 
 # scan prints the tracked files whose content matches the pattern in $2.
-# grep exits 1 for no match, and xargs reports that as 123. A read error also
-# writes to stderr, so the scan fails on any output there.
+# A commit carries the index, so the scan reads the blobs there. No worktree
+# edit, git attribute or sparse checkout changes what it sees.
+# git grep lists the candidates, and grep then drops the binary ones by content.
+# Both exit 1 for no match, and any higher status is a real failure.
 scan() {
-    local label=$1 pattern=$2 path errors
+    local label=$1 pattern=$2 path status=0
+    local list="$scratch/candidates"
     local -a exempt=()
     for path in "${excluded_paths[@]}"; do
-        exempt+=(! -path "./$path")
+        exempt+=(":(exclude,top,literal)${path}")
     done
-    errors="$index_copy.errors"
-    (
-        cd "$index_copy"
-        find . -type f "${exempt[@]}" -print0 \
-            | xargs -0 -r grep -l -i -E -I -e "$pattern" -- 2> "$errors" | sed 's|^\./||'
-    ) || true
-    if [ -s "$errors" ]; then
-        cat "$errors" >&2
-        rm -f "$errors"
-        fail "$label" "grep failed"
-    fi
-    rm -f "$errors"
+    git grep --cached -z -l -i -E -a -e "$pattern" -- . "${exempt[@]}" > "$list" || status=$?
+    [ "$status" -le 1 ] || fail "$label" "git grep failed"
+    while IFS= read -r -d '' path; do
+        status=0
+        git cat-file blob ":0:$path" | grep -i -E -I -e "$pattern" > /dev/null || status=$?
+        [ "$status" -le 1 ] || fail "$label" "grep failed"
+        [ "$status" = 1 ] || printf '%s\n' "$path"
+    done < "$list"
 }
 
-# Check 1: every Go file the commit carries stays gofmt clean.
+# Check 1: every Go file the commit carries stays gofmt clean at the index
+# bytes. A commit carries the index, not the working tree, so the check
+# materializes exactly the tracked Go files, at their index bytes, into a
+# temporary directory and runs gofmt over those copies. It judges nothing
+# else: not the worktree copies, and not the gitignored probe files the
+# worktree happens to hold.
 header "1/14 gofmt"
 gofmt="$(go env GOROOT)/bin/gofmt"
+mkdir "$scratch/gofmt"
+git ls-files -z -- '*.go' | git checkout-index -z --prefix="$scratch/gofmt/" --stdin
 if ! unformatted=$(
-    cd "$index_copy"
-    find . -type f -name '*.go' -print0 | xargs -0 -r "$gofmt" -l | sed 's|^\./||'
+    cd "$scratch/gofmt"
+    find . -type f -print0 | xargs -0 -r "$gofmt" -l | sed 's|^\./||'
 ); then
     fail "1/14 gofmt" "gofmt could not read the indexed copies"
 fi
