@@ -48,6 +48,9 @@ const workDir = "/workspace"
 // removeRetry is the pause between removal attempts while a sandbox still starts.
 const removeRetry = 50 * time.Millisecond
 
+// expiryRetry is the pause between attempts to remove a sandbox whose lifetime ended.
+const expiryRetry = time.Second
+
 // killTimeout bounds the kill of a command whose caller stopped waiting.
 const killTimeout = 5 * time.Second
 
@@ -185,7 +188,9 @@ func (p *Provider) Close() error {
 		var removals sync.WaitGroup
 		for i, id := range ids {
 			removals.Go(func() {
-				if err := p.remove(ctx, id); err != nil && !errors.Is(err, sandbox.ErrNotFound) {
+				err := p.remove(ctx, id)
+				// A removal that Close cut short may have finished, and a dead machine may be gone.
+				if err != nil && !errors.Is(err, sandbox.ErrNotFound) && !sdk.IsNotFound(err) {
 					errs[i] = fmt.Errorf("boxlite: close: sandbox %s: %w", id, err)
 				}
 			})
@@ -211,7 +216,7 @@ func (p *Provider) Close() error {
 
 // Create starts one micro VM and returns its id.
 // The first use of an image pulls it, inside the same ctx.
-// A positive TTL removes the sandbox when it passes.
+// A positive TTL counts from the end of the start and removes the sandbox when it passes.
 // Zero leaves the sandbox up until Destroy, Close, or the end of the process.
 // A negative TTL is refused with sandbox.ErrInvalid.
 // A failed start returns the id beside the error, because the sandbox record already exists.
@@ -231,11 +236,13 @@ func (p *Provider) Create(ctx context.Context, spec sandbox.CreateSpec) (string,
 	}
 	id := box.ID()
 	p.remember(id, box)
-	if err := box.Start(ctx); err != nil {
-		return id, wrap("create: start", err)
-	}
+	err = box.Start(ctx)
 	if spec.TTL > 0 {
+		// BoxLite finishes a start that ctx cut short, so that sandbox needs its limit too.
 		p.expireAfter(id, spec.TTL)
+	}
+	if err != nil {
+		return id, wrap("create: start", err)
 	}
 	return id, nil
 }
@@ -342,11 +349,12 @@ func (p *Provider) Put(ctx context.Context, id, path string, body io.Reader, exe
 // When ctx or req.Timeout ends first, Exec kills the command and returns the context error.
 // No writer is called after Exec returns.
 //
-// Output is text. BoxLite replaces each byte that is not valid UTF-8 with U+FFFD.
+// Output is text. BoxLite replaces each sequence that is not valid UTF-8 with U+FFFD.
 // Write other data to a file and read it with Get.
 // BoxLite keeps the last 1 MiB of output inside the sandbox and drops older output
 // that the host has not read yet. Exec then returns ErrOutputLost.
-// A command that prints no more than that in total never loses any.
+// A command that prints no more than that in total loses none while its sandbox runs.
+// When the machine dies under the command, Exec returns ErrOutputLost or another error.
 // Exec also returns ErrOutputLost when a writer lags more than 64 MiB behind the command.
 // The first error of a writer ends the command and is returned.
 func (p *Provider) Exec(ctx context.Context, id string, req sandbox.ExecRequest, stdout, stderr io.Writer) (int, error) {
@@ -401,10 +409,18 @@ func (p *Provider) Exec(ctx context.Context, id string, req sandbox.ExecRequest,
 	if err != nil {
 		return 0, wrap("exec", err)
 	}
+	// A removal ends the output without a notice, so no code counts once one began.
+	if p.removing(id) {
+		return 0, fmt.Errorf("boxlite: exec: the sandbox was removed under the command: %w", sandbox.ErrNotFound)
+	}
 	if code == -1 {
 		// BoxLite reports this for SIGHUP, and also when the sandbox ends under the command.
-		if err := p.stillRunning(ctx, id); err != nil {
+		info, err := p.runtime.GetInfo(ctx, id)
+		if err != nil {
 			return 0, wrap("exec", err)
+		}
+		if !info.Running {
+			return 0, errors.New("boxlite: exec: the sandbox stopped under the command")
 		}
 	}
 	if code < 0 {
@@ -473,23 +489,12 @@ func (c *waitContext) Done() <-chan struct{} {
 	return c.Context.Done()
 }
 
-// stillRunning returns an error when the sandbox ended or is being removed.
-func (p *Provider) stillRunning(ctx context.Context, id string) error {
+// removing reports whether a sandbox is gone or its removal began.
+func (p *Provider) removing(id string) bool {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	entry, ok := p.live[id]
-	removed := !ok || entry.removing
-	p.mu.Unlock()
-	if removed {
-		return fmt.Errorf("the sandbox was removed under the command: %w", sandbox.ErrNotFound)
-	}
-	info, err := p.runtime.GetInfo(ctx, id)
-	if err != nil {
-		return err
-	}
-	if !info.Running {
-		return errors.New("the sandbox stopped under the command")
-	}
-	return nil
+	return !ok || entry.removing
 }
 
 // Get returns the bytes of the regular file at path, relative to the working directory.
@@ -674,9 +679,21 @@ func (p *Provider) expireAfter(id string, ttl time.Duration) {
 		return
 	}
 	entry.expiry = time.AfterFunc(ttl, func() {
-		ctx, cancel := context.WithTimeout(context.Background(), removeTimeout)
-		defer cancel()
-		_ = p.Destroy(ctx, id) // no caller is left to tell, and closing the provider removes it
+		// No caller is left to tell of a failure. A start that still pulls its image can
+		// refuse the removal for long, so this tries until the sandbox or the provider is gone.
+		for {
+			ctx, cancel := context.WithTimeout(p.closing, removeTimeout)
+			err := p.destroy(ctx, id)
+			cancel()
+			if err == nil || errors.Is(err, sandbox.ErrNotFound) {
+				return
+			}
+			select {
+			case <-p.closing.Done():
+				return
+			case <-time.After(expiryRetry):
+			}
+		}
 	})
 }
 
@@ -711,10 +728,11 @@ func (f *file) Close() error {
 	return f.pipe.Close()
 }
 
-// lossNotice matches what BoxLite puts into an output stream in place of output it lost.
+// lossNotice matches what BoxLite puts into an output stream in place of output it lost,
+// or when the connection to the sandbox broke.
 // BoxLite delivers each notice as a chunk of its own. The Go SDK has no other sign of a loss.
 // A command that prints exactly such a chunk is reported as a loss too, which is the safe side.
-var lossNotice = regexp.MustCompile(`^(\[boxlite\] (stdout|stderr) output dropped [0-9]+ bytes\r\n$|Attach (stream error|failed): (status|code): )`)
+var lossNotice = regexp.MustCompile(`^(\[boxlite\] (stdout|stderr) output dropped [0-9]+ bytes\r\n$|Attach (stream error|failed): (status|code): |ExecStream (failed: (status|code): |ended without a final exit frame$|received an unexpected frame$))`)
 
 // relay carries the output of one command to the writers of its caller.
 // The SDK delivers the output of every command on one goroutine, and BoxLite drops

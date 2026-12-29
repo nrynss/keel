@@ -20,6 +20,9 @@ func TestRelayReportsLostOutput(t *testing.T) {
 		"[boxlite] stderr output dropped 1 bytes\r\n",
 		"Attach stream error: status: 'Internal error', self: \"reader failed\"",
 		"Attach failed: code: 'The service is currently unavailable'",
+		"ExecStream failed: status: Unknown, message: \"transport error\"",
+		"ExecStream ended without a final exit frame",
+		"ExecStream received an unexpected frame",
 	} {
 		r := newRelay()
 		var out bytes.Buffer

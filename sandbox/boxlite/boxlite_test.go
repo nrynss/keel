@@ -9,8 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -438,25 +440,111 @@ func TestExecReturnsAWriterError(t *testing.T) {
 	}
 }
 
-// TestRemovalUnderACommandIsNoExit removes a sandbox while a command ignores signals in it.
+// TestRemovalUnderACommandIsNoExit removes a sandbox while a command still prints.
 func TestRemovalUnderACommandIsNoExit(t *testing.T) {
 	t.Parallel()
 	p := live(t)
-	id := box(t, p)
-	started := make(chan struct{})
-	go func() {
-		<-started
-		_ = p.Destroy(context.Background(), id) // the inspection below reports a failure
-	}()
-	var once sync.Once
-	req := sh("trap '' HUP TERM; echo up; while :; do sleep 0.1; done")
-	req.Timeout = 20 * time.Second
-	code, err := p.Exec(t.Context(), id, req, writerFunc(func(b []byte) (int, error) {
-		once.Do(func() { close(started) })
-		return len(b), nil
-	}), nil)
-	if err == nil || errors.Is(err, context.DeadlineExceeded) || code != 0 {
-		t.Errorf("got %d, %v, want 0 and an error about the removal", code, err)
+	for name, script := range map[string]string{
+		"running": "trap '' HUP TERM; while :; do echo up; sleep 0.05; done",
+		"exited":  "while :; do echo up; sleep 0.05; done & exit 0",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			id := box(t, p)
+			started := make(chan struct{})
+			go func() {
+				<-started
+				time.Sleep(200 * time.Millisecond)      // lets the first process exit
+				_ = p.Destroy(context.Background(), id) // the inspection below reports a failure
+			}()
+			var once sync.Once
+			req := sh(script)
+			req.Timeout = 20 * time.Second
+			code, err := p.Exec(t.Context(), id, req, writerFunc(func(b []byte) (int, error) {
+				once.Do(func() { close(started) })
+				return len(b), nil
+			}), nil)
+			if err == nil || errors.Is(err, context.DeadlineExceeded) || code != 0 {
+				t.Errorf("got %d, %v, want 0 and an error about the removal", code, err)
+			}
+		})
+	}
+}
+
+// machines returns the processes that run a virtual machine out of home.
+func machines(t *testing.T, home string) []int {
+	t.Helper()
+	files, err := filepath.Glob("/proc/[0-9]*/cmdline")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pids []int
+	for _, name := range files {
+		line, err := os.ReadFile(name)
+		if err != nil {
+			continue // the process ended
+		}
+		program, _, _ := strings.Cut(string(line), "\x00")
+		if strings.HasPrefix(program, home) && filepath.Base(program) == "boxlite-shim" {
+			pid, err := strconv.Atoi(filepath.Base(filepath.Dir(name)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+// TestDeadMachineFailsItsCommands kills the machine under two commands.
+// One has exited already, and only its child still prints.
+func TestDeadMachineFailsItsCommands(t *testing.T) {
+	t.Parallel()
+	live(t)
+	home := seededHome(t)
+	p, err := boxlite.New(boxlite.Config{HomeDir: home, Image: testImage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := p.Create(t.Context(), sandbox.CreateSpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var printing, returned sync.WaitGroup
+	for name, script := range map[string]string{
+		"running": "while :; do echo up; sleep 0.05; done",
+		"exited":  "while :; do echo up; sleep 0.05; done & exit 0",
+	} {
+		printing.Add(1)
+		returned.Go(func() {
+			var once sync.Once
+			code, err := p.Exec(context.Background(), id, sh(script), writerFunc(func(b []byte) (int, error) {
+				once.Do(printing.Done)
+				return len(b), nil
+			}), nil)
+			if err == nil || code != 0 {
+				t.Errorf("%s: got %d, %v, want 0 and an error", name, code, err)
+			}
+		})
+	}
+	printing.Wait()
+	time.Sleep(200 * time.Millisecond) // lets the first process exit
+	pids := machines(t, home)
+	if len(pids) == 0 {
+		t.Fatal("no machine found")
+	}
+	for _, pid := range pids {
+		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+			t.Fatal(err)
+		}
+	}
+	begun := time.Now()
+	returned.Wait()
+	if took := time.Since(begun); took > 20*time.Second {
+		t.Errorf("the commands returned %v after the machine died", took)
+	}
+	if err := p.Close(); err != nil {
+		t.Errorf("close: %v", err)
 	}
 }
 
@@ -587,13 +675,12 @@ func TestAbsentSandbox(t *testing.T) {
 	}
 }
 
-// TestCancelledStartIsStillDestroyed cancels Create later and later until it hits the start.
-func TestCancelledStartIsStillDestroyed(t *testing.T) {
-	t.Parallel()
-	p := live(t)
+// cutStart cancels Create later and later until it hits the start, and returns the id.
+func cutStart(t *testing.T, p *boxlite.Provider, spec sandbox.CreateSpec) string {
+	t.Helper()
 	for bound := 4 * time.Millisecond; ; bound += bound / 4 {
 		ctx, cancel := context.WithTimeout(t.Context(), bound)
-		id, err := p.Create(ctx, sandbox.CreateSpec{})
+		id, err := p.Create(ctx, spec)
 		cancel()
 		if err == nil {
 			_ = p.Destroy(context.Background(), id) // the test already failed
@@ -602,16 +689,21 @@ func TestCancelledStartIsStillDestroyed(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatal(err)
 		}
-		if id == "" {
-			continue
+		if id != "" {
+			return id
 		}
-		if err := p.Destroy(t.Context(), id); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := p.Inspect(t.Context(), id); !errors.Is(err, sandbox.ErrNotFound) {
-			t.Errorf("got %v, want ErrNotFound", err)
-		}
-		return
+	}
+}
+
+func TestCancelledStartIsStillDestroyed(t *testing.T) {
+	t.Parallel()
+	p := live(t)
+	id := cutStart(t, p, sandbox.CreateSpec{})
+	if err := p.Destroy(t.Context(), id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Inspect(t.Context(), id); !errors.Is(err, sandbox.ErrNotFound) {
+		t.Errorf("got %v, want ErrNotFound", err)
 	}
 }
 
@@ -651,15 +743,21 @@ func TestTTLRemovesSandbox(t *testing.T) {
 	if ok, err := p.Inspect(t.Context(), id); !ok || err != nil {
 		t.Fatalf("before the TTL: got %v, %v", ok, err)
 	}
+	cut := cutStart(t, p, sandbox.CreateSpec{TTL: 500 * time.Millisecond})
 	deadline := time.Now().Add(10 * time.Second)
-	for {
-		if _, err := p.Inspect(t.Context(), id); errors.Is(err, sandbox.ErrNotFound) {
-			return
+	for name, id := range map[string]string{"started": id, "cut short": cut} {
+		for {
+			_, err := p.Inspect(t.Context(), id)
+			if errors.Is(err, sandbox.ErrNotFound) {
+				break
+			}
+			if time.Now().After(deadline) {
+				_ = p.Destroy(context.Background(), id) // the test already failed
+				t.Errorf("%s: the sandbox outlived its TTL", name)
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("the sandbox outlived its TTL")
-		}
-		time.Sleep(50 * time.Millisecond)
 	}
 }
 
@@ -781,6 +879,11 @@ func TestCrashLeavesNoSandbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = cmd.Wait() // the kill makes it an error
+	for deadline := time.Now().Add(10 * time.Second); len(machines(t, home)) > 0; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the machine outlived the process that made it")
+		}
+	}
 
 	var p *boxlite.Provider
 	for range 50 {
@@ -793,6 +896,9 @@ func TestCrashLeavesNoSandbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
+	if left, err := os.ReadDir(filepath.Join(home, "boxes")); err != nil || len(left) != 0 {
+		t.Errorf("the next New left %d sandbox disks, %v", len(left), err)
+	}
 	if _, err := p.Inspect(t.Context(), id); !errors.Is(err, sandbox.ErrNotFound) {
 		t.Errorf("got %v, want ErrNotFound", err)
 	}
