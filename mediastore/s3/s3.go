@@ -258,12 +258,9 @@ func (b *Backend) writeSeekable(ctx context.Context, blobID string, src lengthed
 	}
 	size = max(size-pos, 0)
 	if _, err := b.client.PutObject(ctx, &s3sdk.PutObjectInput{
-		Bucket: aws.String(b.bucket),
-		Key:    aws.String(blobID),
-		// The body keeps Seek, because the SDK hashes it first over plain
-		// http and must rewind. It hides Close, because the transport would
-		// close a file that belongs to the caller.
-		Body:          struct{ io.ReadSeeker }{src},
+		Bucket:        aws.String(b.bucket),
+		Key:           aws.String(blobID),
+		Body:          &window{src: src, start: pos, size: size},
 		ContentLength: aws.Int64(size),
 	}); err != nil {
 		return 0, fmt.Errorf("s3: write %s: put: %w", blobID, err)
@@ -419,6 +416,44 @@ func validKey(name string) bool {
 		return false
 	}
 	return !strings.Contains(name, "/")
+}
+
+// window is the part of a source that one put sends. Its size is fixed when
+// the put starts. The SDK measures a body that seeks and sends the length it
+// finds, so a source that grows meanwhile would store more than Write reports.
+// A source that shrinks ends early, and the put then fails.
+type window struct {
+	src   io.ReadSeeker
+	start int64
+	size  int64
+	off   int64
+}
+
+func (w *window) Read(p []byte) (int, error) {
+	left := w.size - w.off
+	if left <= 0 {
+		return 0, io.EOF
+	}
+	n, err := w.src.Read(p[:min(int64(len(p)), left)])
+	w.off += int64(n)
+	return n, err
+}
+
+func (w *window) Seek(offset int64, whence int) (int64, error) {
+	switch whence {
+	case io.SeekCurrent:
+		offset += w.off
+	case io.SeekEnd:
+		offset += w.size
+	}
+	if offset < 0 {
+		return 0, errors.New("s3: seek before the start of the body")
+	}
+	if _, err := w.src.Seek(w.start+offset, io.SeekStart); err != nil {
+		return 0, err
+	}
+	w.off = offset
+	return offset, nil
 }
 
 // objectReader reads one object through ranged gets. Open learns the

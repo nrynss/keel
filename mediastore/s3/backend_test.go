@@ -214,6 +214,64 @@ func TestASeekableSourceWritesOverPlainHTTP(t *testing.T) {
 	}
 }
 
+// resizedSource is a source whose length changes to next right after the first
+// measurement, the way a file does while another process writes it.
+type resizedSource struct {
+	*bytes.Reader
+	next []byte
+}
+
+func (r *resizedSource) Seek(offset int64, whence int) (int64, error) {
+	n, err := r.Reader.Seek(offset, whence)
+	if whence == io.SeekEnd && r.next != nil {
+		r.Reset(r.next)
+		r.next = nil
+	}
+	return n, err
+}
+
+// TestWriteReportsTheSizeTheServiceHolds changes the length of the source
+// during the put. A grown source stores the length measured first, and a
+// shrunk one is an error.
+func TestWriteReportsTheSizeTheServiceHolds(t *testing.T) {
+	fake, endpoint, client := newFakeS3(t, time.Now)
+	plain := httptest.NewServer(fake)
+	defer plain.Close()
+	body := deterministic(1005)
+	for scheme, b := range map[string]*Backend{
+		"https": openBackend(t, endpoint, client),
+		"http":  openBackend(t, plain.URL, plain.Client()),
+	} {
+		n, err := b.Write(t.Context(), "grown-"+scheme, &resizedSource{bytes.NewReader(body[:1000]), body})
+		if err != nil || n != 1000 {
+			t.Errorf("%s: a grown source gave %d, %v, want 1000 and no error", scheme, n, err)
+		}
+		if !bytes.Equal(fake.bodyOf("grown-"+scheme), body[:1000]) {
+			t.Errorf("%s: the service holds other bytes than Write reported", scheme)
+		}
+		if n, err := b.Write(t.Context(), "shrunk-"+scheme, &resizedSource{bytes.NewReader(body[:1000]), body[:400]}); err == nil {
+			t.Errorf("%s: a shrunk source gave %d and no error", scheme, n)
+		}
+	}
+}
+
+// TestASourcePastItsEndStoresAnEmptyObject hands over a source positioned past
+// its end. The put still names its length, which the double requires.
+func TestASourcePastItsEndStoresAnEmptyObject(t *testing.T) {
+	fake, endpoint, client := newFakeS3(t, time.Now)
+	b := openBackend(t, endpoint, client)
+	src := bytes.NewReader(make([]byte, 10))
+	if _, err := src.Seek(15, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := b.Write(t.Context(), "blob", src); n != 0 || err != nil {
+		t.Fatalf("got %d, %v, want an empty object", n, err)
+	}
+	if !fake.holds("blob") || len(fake.bodyOf("blob")) != 0 {
+		t.Error("the service does not hold an empty object")
+	}
+}
+
 func TestDeleteOfAnAbsentObjectMatchesNotFound(t *testing.T) {
 	_, endpoint, client := newFakeS3(t, func() time.Time { return base })
 	b := openBackend(t, endpoint, client)
