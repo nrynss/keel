@@ -57,6 +57,9 @@ const killTimeout = 5 * time.Second
 // removeTimeout bounds a removal that no caller bounds, and the wait of Close for work left behind.
 const removeTimeout = 30 * time.Second
 
+// freeTimeout bounds the wait of Close for the runtime to end.
+const freeTimeout = 10 * time.Second
+
 // maxBacklog bounds the output one command may queue for a writer that lags.
 const maxBacklog = 64 << 20
 
@@ -99,6 +102,9 @@ type Provider struct {
 
 	// closed is closed when Close has finished.
 	closed chan struct{}
+
+	// freed is closed when the runtime is gone, which can be later than closed.
+	freed chan struct{}
 
 	mu   sync.Mutex
 	live map[string]*instance
@@ -157,6 +163,7 @@ func New(cfg Config) (*Provider, error) {
 		closing: closing,
 		close:   cancel,
 		closed:  make(chan struct{}),
+		freed:   make(chan struct{}),
 		live:    make(map[string]*instance),
 	}, nil
 }
@@ -164,7 +171,9 @@ func New(cfg Config) (*Provider, error) {
 // Close removes every sandbox this provider created and releases the runtime.
 // It cancels calls in progress and waits for them to return.
 // A virtual machine that died earlier can hold Close for another 30 seconds.
-// It returns an error when a sandbox could not be removed.
+// It returns an error when a sandbox could not be removed. Commands that still print in
+// such a sandbox can keep the runtime from ending, and Close then gives up on it after
+// 10 seconds. The home directory stays locked until the process ends.
 // A second Close returns the first result.
 func (p *Provider) Close() error {
 	if p == nil || p.runtime == nil {
@@ -199,7 +208,7 @@ func (p *Provider) Close() error {
 		removals.Wait()
 
 		idle := make(chan struct{})
-		go func() { // ends with the background work, which closing the runtime below cuts short
+		go func() { // ends with the background work, or when the runtime is gone
 			p.background.Wait()
 			close(idle)
 		}()
@@ -207,12 +216,28 @@ func (p *Provider) Close() error {
 		case <-idle:
 		case <-ctx.Done():
 		}
-		if err := p.runtime.Close(); err != nil {
+		if err := p.free(p.runtime.Close, freeTimeout); err != nil {
 			errs[len(ids)] = fmt.Errorf("boxlite: close: %w", err)
 		}
 		p.closeErr = errors.Join(errs...)
 	})
 	return p.closeErr
+}
+
+// free ends the runtime through end, and stops waiting for it at limit.
+// The runtime delivers queued output before it ends, so output that never stops holds it.
+func (p *Provider) free(end func() error, limit time.Duration) error {
+	ended := make(chan error, 1)
+	go func() { // ends with the runtime, or with the process when output never stops
+		ended <- end()
+		close(p.freed)
+	}()
+	select {
+	case err := <-ended:
+		return err
+	case <-time.After(limit):
+		return fmt.Errorf("the runtime still delivers output after %v", limit)
+	}
 }
 
 // Create starts one micro VM and returns its id.
@@ -260,7 +285,7 @@ func (p *Provider) allocate(ctx context.Context) (*sdk.Box, error) {
 	results := make(chan result)
 	// The SDK leaves an allocation running when ctx ends, and that keeps the home
 	// directory locked. This goroutine sees it through, so Close can wait for it.
-	// It ends when the allocation does, or when Close gives up and frees the runtime.
+	// It ends when the allocation does, or when the runtime is gone.
 	p.background.Go(func() {
 		box, err := p.runtime.Create(context.WithoutCancel(ctx), p.image,
 			sdk.WithWorkDir(workDir),
@@ -448,13 +473,13 @@ func (p *Provider) await(ctx context.Context, execution *sdk.Execution, out *rel
 	// early release, and the SDK then panics on a goroutine where nobody can recover it.
 	// The kill below spares a child in the background, so its output can flow on until the
 	// sandbox is gone. This goroutine stays that long. It ends when the output does, or when
-	// Close frees the runtime.
+	// the runtime is gone.
 	p.background.Go(func() {
 		code, err := execution.Wait(context.WithoutCancel(ctx))
 		results <- result{code, err}
 		<-settled // the kill below reads the handle too
 		if errors.Is(err, sdk.ErrRuntimeClosed) {
-			<-p.closed // the output may flow until the runtime is gone
+			<-p.freed // the output may flow until the runtime is gone
 		}
 		_ = execution.Close() // Close always returns nil
 	})

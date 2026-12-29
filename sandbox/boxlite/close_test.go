@@ -82,3 +82,19 @@ func TestOnlyARefusedRemovalStopsCounting(t *testing.T) {
 		}
 	}
 }
+
+// TestCloseGivesUpOnARuntimeThatNeverEnds stands in for output that never stops.
+func TestCloseGivesUpOnARuntimeThatNeverEnds(t *testing.T) {
+	p := &Provider{freed: make(chan struct{})}
+	end := make(chan struct{})
+	if err := p.free(func() error { <-end; return nil }, 20*time.Millisecond); err == nil {
+		t.Error("got nil for a runtime that did not end")
+	}
+	select {
+	case <-p.freed:
+		t.Error("the runtime counts as gone while it still runs")
+	default:
+	}
+	close(end)
+	<-p.freed // commands may release their handles only now
+}
