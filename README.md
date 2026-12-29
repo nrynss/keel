@@ -18,7 +18,7 @@ nothing logs on its own, and nothing panics.
 go get github.com/nrynss/keel@v0.10.1
 ```
 
-Go 1.27 or newer. The `ffmpeg` package runs the `ffmpeg` and `ffprobe` binaries, so install those
+Go 1.27.5 or newer. The `ffmpeg` package runs the `ffmpeg` and `ffprobe` binaries, so install those
 if you use it. Pin ffmpeg 9.0.1: the media tests and CI assert durations exactly on that version,
 and other versions may differ by milliseconds. For example, install the static build with
 `docker create mwader/static-ffmpeg:9.0.1`, then `docker cp` both binaries out of it. Everything
@@ -1485,7 +1485,7 @@ on v0, a minor release may break it. Once v1 lands, a breaking change needs a ma
 ./tools/check.sh
 ```
 
-That runs the same fourteen checks CI runs. Five of them walk the dependency edges, keeping SQLite
+That runs all fourteen checks, with the Go version `go.mod` names. Five of them walk the dependency edges, keeping SQLite
 and its driver chain, the TOML parser, the PDF library and the object storage client inside their packages.
 The rest cover formatting, vet, staticcheck, a `CGO_ENABLED=0` build, the race-enabled tests, the two
 content scans, the convention checker and the frozen-API diff. It needs
@@ -1496,6 +1496,18 @@ content scans, the convention checker and the frozen-API diff. It needs
 its native library against a pinned digest and runs vet, staticcheck, the convention checker and the
 tests there. It needs `linux/amd64` and a usable `/dev/kvm`. The module has its own tags, in the form
 `sandbox/boxlite/vX.Y.Z`, and no record under `api/`.
+
+The checks run on your machine through two git hooks. Turn them on once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+The pre-commit hook runs `./tools/check.sh --quick`, which covers formatting and the content scans.
+The pre-push hook runs every check on the commit you push. It adds
+`./tools/boxlite.sh` when the push changes that module. CI runs the quick checks on an ordinary
+pull request. It builds and tests only on a pull request from a `release-*` branch, or when started
+by hand.
 
 ## License
 

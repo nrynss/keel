@@ -158,14 +158,14 @@ func rules(violations []violation) []string {
 // while the directories the go tool keeps out of the ./... pattern stay out.
 func TestPackageDirs(t *testing.T) {
 	root := t.TempDir()
-	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/scratch\n\ngo 1.27.1\n")
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/scratch\n\ngo 1.27.5\n")
 	writeFile(t, filepath.Join(root, "plain", "plain.go"), "package plain\n")
 	writeFile(t, filepath.Join(root, "winonly", "only_windows.go"),
 		"//go:build windows\n\npackage winonly\n\nimport \"os\"\n\n// Only reads the environment.\nfunc Only() string { return os.Getenv(\"X\") }\n")
 	writeFile(t, filepath.Join(root, "ignoreonly", "gen.go"),
 		"//go:build ignore\n\npackage ignoreonly\n")
 	writeFile(t, filepath.Join(root, "testdata", "inner", "inner.go"), "package inner\n")
-	writeFile(t, filepath.Join(root, "nested", "go.mod"), "module example.com/nested\n\ngo 1.27.1\n")
+	writeFile(t, filepath.Join(root, "nested", "go.mod"), "module example.com/nested\n\ngo 1.27.5\n")
 	writeFile(t, filepath.Join(root, "nested", "nested.go"), "package nested\n")
 	writeFile(t, filepath.Join(root, "_under", "under.go"), "package under\n")
 	writeFile(t, filepath.Join(root, ".hidden", "hidden.go"), "package hidden\n")
@@ -206,7 +206,7 @@ func TestPackageDirs(t *testing.T) {
 // report a breach, since a build on that platform would compile the call.
 func TestCheckReportsExcludedPackage(t *testing.T) {
 	root := t.TempDir()
-	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/scratch\n\ngo 1.27.1\n")
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/scratch\n\ngo 1.27.5\n")
 	writeFile(t, filepath.Join(root, "winonly", "only_windows.go"),
 		"//go:build windows\n\npackage winonly\n\nimport \"os\"\n\n// Only reads the environment.\nfunc Only() string { return os.Getenv(\"X\") }\n")
 	t.Chdir(root)
@@ -229,7 +229,7 @@ func TestCheckReportsExcludedPackage(t *testing.T) {
 // in-context file, a test file and an underscore file stay clean.
 func TestCheckBuildContext(t *testing.T) {
 	root := t.TempDir()
-	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/scratch\n\ngo 1.27.1\n")
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/scratch\n\ngo 1.27.5\n")
 	writeFile(t, filepath.Join(root, "foreign", "edge_windows.go"),
 		"//go:build windows\n\npackage foreign\n\n// W runs on Windows only.\nfunc W() {}\n")
 	writeFile(t, filepath.Join(root, "arch", "edge_arm64.go"),

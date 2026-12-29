@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Run the checks that compile nothing before every commit.
+set -euo pipefail
+exec "$(git rev-parse --show-toplevel)/tools/check.sh" --quick
