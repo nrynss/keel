@@ -15,7 +15,7 @@ nothing logs on its own, and nothing panics.
 ## Install
 
 ```bash
-go get github.com/nrynss/keel@v0.10.1
+go get github.com/nrynss/keel@v0.11.0
 ```
 
 Go 1.27.5 or newer. The `ffmpeg` package runs the `ffmpeg` and `ffprobe` binaries, so install those
