@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Run every check on the commit being pushed.
-# The gate reads the checkout, so the push must carry the checked out commit and
-# no tracked file may differ from it. A commit the remote already holds passed
-# before, so a tag on it or a deleted branch needs no second run.
+# The gate compiles the checkout, so the push must carry the checked out commit,
+# no tracked file may differ from it, and no untracked file may sit beside it.
+# The hook skips a deletion and a commit at the tip of a remote branch, so
+# tagging a merged release does not run the gate again.
 set -euo pipefail
 
 remote=$1
@@ -13,7 +14,7 @@ while read -r _ local_oid remote_ref _; do
         continue
     fi
     commit=$(git rev-parse "${local_oid}^{commit}")
-    if [ -n "$(git for-each-ref --contains "$commit" --count=1 "refs/remotes/${remote}/")" ]; then
+    if [ -n "$(git for-each-ref --points-at "$commit" --count=1 "refs/remotes/${remote}/")" ]; then
         continue
     fi
     if [ "$commit" != "$head" ]; then
@@ -27,6 +28,10 @@ if [ "$needed" = 0 ]; then
 fi
 if ! git diff --quiet HEAD --; then
     echo "FAIL pre-push: tracked files differ from the commit, commit or stash them first" >&2
+    exit 1
+fi
+if [ -n "$(git ls-files --others --exclude-standard "$(git rev-parse --show-toplevel)")" ]; then
+    echo "FAIL pre-push: untracked files would be compiled but not pushed, add or remove them first" >&2
     exit 1
 fi
 

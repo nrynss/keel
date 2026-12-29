@@ -78,22 +78,18 @@ consumer_re='thutapi|ajilamu|reprise|dev-diary'
 # and numbered notes about invariants or rounds.
 plan_re='\bT[0-9]+(\.[0-9]+)?[a-z]?\b|\bP[0-9]+\b|plan\.md|project\.md|handoff\.md|§|invariant [0-9]+|round[0-9]+'
 
-# Tracked files feed the two content scans below.
-mapfile -d '' -t tracked_files < <(git ls-files -z)
-scanned_files=()
-for path in "${tracked_files[@]}"; do
-    keep=1
-    for excluded in "${excluded_paths[@]}"; do
-        if [ "$path" = "$excluded" ]; then
-            keep=0
-            break
-        fi
+# scan prints the tracked files whose content matches the pattern in $2.
+# It reads the index, because a commit carries the index and not the worktree.
+# git grep exits 1 for no match, and any higher status is a real failure.
+scan() {
+    local label=$1 pattern=$2 status=0 path
+    local -a exempt=()
+    for path in "${excluded_paths[@]}"; do
+        exempt+=(":(exclude,top,literal)${path}")
     done
-    # A tracked file missing from the worktree has no content to scan.
-    if [ "$keep" = 1 ] && [ -f "$path" ]; then
-        scanned_files+=("$path")
-    fi
-done
+    git grep --cached -l -i -E -I -e "$pattern" -- . "${exempt[@]}" || status=$?
+    [ "$status" -le 1 ] || fail "$label" "git grep failed"
+}
 
 # Check 1: every Go file the commit carries stays gofmt clean at the index
 # bytes. A commit carries the index, not the working tree, so the check
@@ -102,13 +98,14 @@ done
 # else: not the worktree copies, and not the gitignored probe files the
 # worktree happens to hold.
 header "1/14 gofmt"
+gofmt="$(go env GOROOT)/bin/gofmt"
 gofmt_tmp=$(mktemp -d)
 api_tmp=
 trap 'rm -rf "$gofmt_tmp" "$api_tmp"' EXIT
 git ls-files -z -- '*.go' | git checkout-index -z --prefix="$gofmt_tmp/" --stdin
 if ! unformatted=$(
     cd "$gofmt_tmp"
-    find . -type f -print0 | xargs -0 -r gofmt -l | sed 's|^\./||'
+    find . -type f -print0 | xargs -0 -r "$gofmt" -l | sed 's|^\./||'
 ); then
     fail "1/14 gofmt" "gofmt could not read the indexed copies"
 fi
@@ -163,29 +160,25 @@ else
     echo "no packages yet, skipping"
 fi
 
-# Both content scans pass -I to grep so they judge file content and not file names.
+# Both content scans pass -I to git grep so they judge file content and not file names.
 # Grep treats a file holding a NUL byte as binary and as if it held no matches.
 # The binary fixtures carry every short byte sequence by chance, and chance is not a citation.
 # A text file named *.bin holds real words, and grep still scans it.
 # Check 6: no consumer name in a tracked file.
 header "6/14 consumer names"
-if [ "${#scanned_files[@]}" -gt 0 ]; then
-    hits=$(grep -l -i -E -I -e "$consumer_re" -- "${scanned_files[@]}" || true)
-    if [ -n "$hits" ]; then
-        printf '%s\n' "$hits"
-        fail "6/14 consumer names" "tracked files above name a consumer"
-    fi
+hits=$(scan "6/14 consumer names" "$consumer_re") || exit 1
+if [ -n "$hits" ]; then
+    printf '%s\n' "$hits"
+    fail "6/14 consumer names" "tracked files above name a consumer"
 fi
 passed
 
 # Check 7: no planning reference in a tracked file.
 header "7/14 plan references"
-if [ "${#scanned_files[@]}" -gt 0 ]; then
-    hits=$(grep -l -i -E -I -e "$plan_re" -- "${scanned_files[@]}" || true)
-    if [ -n "$hits" ]; then
-        printf '%s\n' "$hits"
-        fail "7/14 plan references" "tracked files above cite planning"
-    fi
+hits=$(scan "7/14 plan references" "$plan_re") || exit 1
+if [ -n "$hits" ]; then
+    printf '%s\n' "$hits"
+    fail "7/14 plan references" "tracked files above cite planning"
 fi
 passed
 
