@@ -22,6 +22,7 @@ fail() {
     exit 1
 }
 
+[ "$#" -le 1 ] || fail setup "too many arguments, the only one is --quick"
 quick=0
 case "${1:-}" in
     "") ;;

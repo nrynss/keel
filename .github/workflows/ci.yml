@@ -61,3 +61,25 @@ jobs:
       # are staged. The gate has nothing left to compare once they are committed.
       - name: Run every quality gate
         run: KEEL_REQUIRE_FFMPEG=1 tools/check.sh
+
+  # The BoxLite provider is a nested module that needs cgo and a virtual machine.
+  release-boxlite:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Install Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: sandbox/boxlite/go.mod
+          # The native library sits in the module cache, so do not save it there.
+          cache: false
+
+      # The runner has /dev/kvm but its user may not open it.
+      - name: Open /dev/kvm to the runner
+        run: sudo chmod 0666 /dev/kvm
+
+      - name: Run the BoxLite gate
+        run: tools/boxlite.sh
