@@ -231,6 +231,7 @@ func TestExecReportsExitCodes(t *testing.T) {
 		{sh("exit 0"), 0},
 		{sh("exit 7"), 7},
 		{sh("kill -9 $$"), 137},
+		{sh("kill -1 $$"), 129},
 		{sandbox.ExecRequest{Argv: []string{"/no/such/program"}}, 127},
 	} {
 		code, err := p.Exec(t.Context(), id, tc.req, nil, nil)
@@ -308,16 +309,154 @@ func TestExecTimeoutWaitsForWriteInProgress(t *testing.T) {
 	}
 }
 
+// TestExecDeliversAllOutput prints less than BoxLite buffers, which must arrive whole.
 func TestExecDeliversAllOutput(t *testing.T) {
 	t.Parallel()
 	p := live(t)
 	id := box(t, p)
 	var out bytes.Buffer
-	if _, err := p.Exec(t.Context(), id, sh("head -c 5000000 /dev/zero"), &out, nil); err != nil {
+	if _, err := p.Exec(t.Context(), id, sh("head -c 1000000 /dev/zero"), &out, nil); err != nil {
 		t.Fatal(err)
 	}
-	if out.Len() != 5000000 {
-		t.Errorf("got %d bytes, want 5000000", out.Len())
+	if out.Len() != 1000000 {
+		t.Errorf("got %d bytes, want 1000000", out.Len())
+	}
+}
+
+// TestExecNeverHidesLostOutput prints more than BoxLite buffers.
+// A busy machine may lose some of it, but not without an error.
+func TestExecNeverHidesLostOutput(t *testing.T) {
+	t.Parallel()
+	p := live(t)
+	id := box(t, p)
+	var out bytes.Buffer
+	_, err := p.Exec(t.Context(), id, sh("head -c 20000000 /dev/zero"), &out, nil)
+	if err != nil && !errors.Is(err, boxlite.ErrOutputLost) {
+		t.Fatal(err)
+	}
+	if err == nil && out.Len() != 20000000 {
+		t.Errorf("got %d of 20000000 bytes and no error", out.Len())
+	}
+}
+
+// TestExecRefusesBadRequests checks what must not reach the program changed.
+func TestExecRefusesBadRequests(t *testing.T) {
+	t.Parallel()
+	p := live(t)
+	id := box(t, p)
+	for name, req := range map[string]sandbox.ExecRequest{
+		"no command":       {},
+		"empty command":    {Argv: []string{""}},
+		"NUL argument":     {Argv: []string{"echo", "a\x00b"}},
+		"non-UTF-8":        {Argv: []string{"echo", "\xff"}},
+		"absolute dir":     {Argv: []string{"true"}, Dir: "/etc"},
+		"dir above":        {Argv: []string{"true"}, Dir: "../etc"},
+		"negative timeout": {Argv: []string{"true"}, Timeout: -1},
+	} {
+		if code, err := p.Exec(t.Context(), id, req, nil, nil); !errors.Is(err, sandbox.ErrInvalid) || code != 0 {
+			t.Errorf("%s: got %d, %v, want 0 and ErrInvalid", name, code, err)
+		}
+	}
+	if _, err := p.Create(t.Context(), sandbox.CreateSpec{TTL: -1}); !errors.Is(err, sandbox.ErrInvalid) {
+		t.Errorf("negative TTL: got %v, want ErrInvalid", err)
+	}
+}
+
+func TestExecEndsStandardInput(t *testing.T) {
+	t.Parallel()
+	p := live(t)
+	id := box(t, p)
+	code, err := p.Exec(t.Context(), id, sandbox.ExecRequest{Argv: []string{"cat"}, Timeout: 20 * time.Second}, nil, nil)
+	if code != 0 || err != nil {
+		t.Errorf("got %d, %v, want 0", code, err)
+	}
+}
+
+// TestExecTimeoutHoldsWithABackgroundChild leaves a child that keeps the output open.
+func TestExecTimeoutHoldsWithABackgroundChild(t *testing.T) {
+	t.Parallel()
+	p := live(t)
+	id := box(t, p)
+	req := sh("sleep 600 & echo ok")
+	req.Timeout = time.Second
+	var out bytes.Buffer
+	begun := time.Now()
+	code, err := p.Exec(t.Context(), id, req, &out, nil)
+	if !errors.Is(err, context.DeadlineExceeded) || code != 0 {
+		t.Errorf("got %d, %v, want 0 and DeadlineExceeded", code, err)
+	}
+	if took := time.Since(begun); took > 5*time.Second {
+		t.Errorf("a timeout of one second took %v", took)
+	}
+	if out.String() != "ok\n" {
+		t.Errorf("output before the timeout: %q", out.String())
+	}
+}
+
+// TestSlowWriterLeavesOtherCommandsAlone blocks one writer while others stream.
+func TestSlowWriterLeavesOtherCommandsAlone(t *testing.T) {
+	t.Parallel()
+	p := live(t)
+	slow, fast := box(t, p), box(t, p)
+	held, release := make(chan struct{}), make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		var once sync.Once
+		_, err := p.Exec(context.Background(), slow, sh("echo up"), writerFunc(func(b []byte) (int, error) {
+			once.Do(func() { close(held) })
+			<-release
+			return len(b), nil
+		}), nil)
+		result <- err
+	}()
+	<-held
+	req := sh("seq 100000") // less than BoxLite buffers, so nothing may be lost
+	req.Timeout = 30 * time.Second
+	var out bytes.Buffer
+	_, err := p.Exec(t.Context(), fast, req, &out, nil)
+	close(release)
+	if err != nil {
+		t.Errorf("the other command: %v", err)
+	}
+	if !strings.HasSuffix(out.String(), "\n100000\n") {
+		t.Errorf("the other command delivered %d bytes without its last line", out.Len())
+	}
+	if err := <-result; err != nil {
+		t.Errorf("the slow command: %v", err)
+	}
+}
+
+func TestExecReturnsAWriterError(t *testing.T) {
+	t.Parallel()
+	p := live(t)
+	id := box(t, p)
+	full := errors.New("disk full")
+	req := sandbox.ExecRequest{Argv: []string{"yes"}, Timeout: 20 * time.Second}
+	code, err := p.Exec(t.Context(), id, req, writerFunc(func([]byte) (int, error) { return 0, full }), nil)
+	if !errors.Is(err, full) || code != 0 {
+		t.Errorf("got %d, %v, want 0 and the writer error", code, err)
+	}
+}
+
+// TestRemovalUnderACommandIsNoExit removes a sandbox while a command ignores signals in it.
+func TestRemovalUnderACommandIsNoExit(t *testing.T) {
+	t.Parallel()
+	p := live(t)
+	id := box(t, p)
+	started := make(chan struct{})
+	go func() {
+		<-started
+		_ = p.Destroy(context.Background(), id) // the inspection below reports a failure
+	}()
+	var once sync.Once
+	req := sh("trap '' HUP TERM; echo up; while :; do sleep 0.1; done")
+	req.Timeout = 20 * time.Second
+	code, err := p.Exec(t.Context(), id, req, writerFunc(func(b []byte) (int, error) {
+		once.Do(func() { close(started) })
+		return len(b), nil
+	}), nil)
+	if err == nil || errors.Is(err, context.DeadlineExceeded) || code != 0 {
+		t.Errorf("got %d, %v, want 0 and an error about the removal", code, err)
 	}
 }
 
@@ -371,6 +510,65 @@ func TestFiles(t *testing.T) {
 	}
 }
 
+func TestGetReadsHolesAndRefusesPipes(t *testing.T) {
+	t.Parallel()
+	p := live(t)
+	id := box(t, p)
+	ctx := t.Context()
+	if code, err := p.Exec(ctx, id, sh("truncate -s 3000000 holes && printf end >> holes && mkfifo pipe"), nil, nil); code != 0 || err != nil {
+		t.Fatal(code, err)
+	}
+	rc, err := p.Get(ctx, id, "holes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	got, err := io.ReadAll(rc)
+	if want := append(make([]byte, 3000000), "end"...); err != nil || !bytes.Equal(got, want) {
+		t.Errorf("got %d bytes, %v, want %d", len(got), err, len(want))
+	}
+	if _, err := p.Get(ctx, id, "pipe"); !errors.Is(err, sandbox.ErrInvalid) {
+		t.Errorf("pipe: got %v, want ErrInvalid", err)
+	}
+}
+
+func TestPutLeavesDirectoriesAlone(t *testing.T) {
+	t.Parallel()
+	p := live(t)
+	id := box(t, p)
+	ctx := t.Context()
+	if code, err := p.Exec(ctx, id, sh("chmod 1777 . && mkdir open && chmod 777 open && ln -s open link"), nil, nil); code != 0 || err != nil {
+		t.Fatal(code, err)
+	}
+	for _, path := range []string{"open/f", "link/g"} {
+		if err := p.Put(ctx, id, path, strings.NewReader("x"), false); err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+	}
+	var out bytes.Buffer
+	if _, err := p.Exec(ctx, id, sh("stat -c %a . open; ls open"), &out, nil); err != nil {
+		t.Fatal(err)
+	}
+	if want := "1777\n777\nf\ng\n"; out.String() != want {
+		t.Errorf("got %q, want %q", out.String(), want)
+	}
+}
+
+func TestIDPrefixNamesNoSandbox(t *testing.T) {
+	t.Parallel()
+	p := live(t)
+	id := box(t, p)
+	if _, err := p.Inspect(t.Context(), id[:5]); !errors.Is(err, sandbox.ErrNotFound) {
+		t.Errorf("inspect: got %v, want ErrNotFound", err)
+	}
+	if err := p.Destroy(t.Context(), id[:5]); !errors.Is(err, sandbox.ErrNotFound) {
+		t.Errorf("destroy: got %v, want ErrNotFound", err)
+	}
+	if ok, err := p.Inspect(t.Context(), id); !ok || err != nil {
+		t.Errorf("the sandbox is gone: %v, %v", ok, err)
+	}
+}
+
 func TestAbsentSandbox(t *testing.T) {
 	t.Parallel()
 	p := live(t)
@@ -389,23 +587,57 @@ func TestAbsentSandbox(t *testing.T) {
 	}
 }
 
+// TestCancelledStartIsStillDestroyed cancels Create later and later until it hits the start.
 func TestCancelledStartIsStillDestroyed(t *testing.T) {
 	t.Parallel()
 	p := live(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
-	defer cancel()
-	id, err := p.Create(ctx, sandbox.CreateSpec{})
-	if err == nil {
-		t.Fatal("the start finished before it could be cancelled")
+	for bound := 4 * time.Millisecond; ; bound += bound / 4 {
+		ctx, cancel := context.WithTimeout(t.Context(), bound)
+		id, err := p.Create(ctx, sandbox.CreateSpec{})
+		cancel()
+		if err == nil {
+			_ = p.Destroy(context.Background(), id) // the test already failed
+			t.Fatalf("no bound up to %v cancelled a start and returned an id", bound)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		if id == "" {
+			continue
+		}
+		if err := p.Destroy(t.Context(), id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.Inspect(t.Context(), id); !errors.Is(err, sandbox.ErrNotFound) {
+			t.Errorf("got %v, want ErrNotFound", err)
+		}
+		return
 	}
-	if id == "" {
-		t.Skip("the allocation itself was cancelled")
-	}
-	if err := p.Destroy(t.Context(), id); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.Inspect(t.Context(), id); !errors.Is(err, sandbox.ErrNotFound) {
-		t.Errorf("got %v, want ErrNotFound", err)
+}
+
+// TestCloseLeavesTheHomeDirectoryFree closes right after a Create that ctx cut short.
+func TestCloseLeavesTheHomeDirectoryFree(t *testing.T) {
+	t.Parallel()
+	live(t)
+	home := seededHome(t)
+	for _, bound := range []time.Duration{0, 2 * time.Millisecond, 10 * time.Millisecond, 40 * time.Millisecond, time.Minute} {
+		p, err := boxlite.New(boxlite.Config{HomeDir: home, Image: testImage})
+		if err != nil {
+			t.Fatalf("open before a bound of %v: %v", bound, err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), bound)
+		_, _ = p.Create(ctx, sandbox.CreateSpec{}) // the bound decides the outcome, and Close must handle each
+		cancel()
+		if err := p.Close(); err != nil {
+			t.Errorf("close after a bound of %v: %v", bound, err)
+		}
+		left, err := os.ReadDir(filepath.Join(home, "boxes"))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Error(err)
+		}
+		if len(left) != 0 {
+			t.Errorf("a bound of %v left %d sandbox disks after Close", bound, len(left))
+		}
 	}
 }
 
@@ -455,6 +687,7 @@ func TestCloseCancelsCallsAndRefusesLaterOnes(t *testing.T) {
 	go func() {
 		_, err := p.Exec(context.Background(), id, sh("echo up; sleep 60"), writerFunc(func(b []byte) (int, error) {
 			once.Do(func() { close(started) })
+			time.Sleep(2 * time.Second) // Exec waits for this write, so Close must too
 			return len(b), nil
 		}), nil)
 		result <- err
@@ -467,8 +700,16 @@ func TestCloseCancelsCallsAndRefusesLaterOnes(t *testing.T) {
 	if took := time.Since(begun); took > 10*time.Second {
 		t.Errorf("close took %v", took)
 	}
-	if err := <-result; !errors.Is(err, context.Canceled) {
-		t.Errorf("exec: got %v, want Canceled", err)
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("exec: got %v, want Canceled", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Close returned before the call in progress did")
+	}
+	if err := p.Destroy(t.Context(), id); !errors.Is(err, sandbox.ErrNotFound) {
+		t.Errorf("destroy after Close: got %v, want ErrNotFound", err)
 	}
 	if _, err := io.ReadAll(unread); err == nil {
 		t.Error("a reader left open read to its end after Close")

@@ -7,9 +7,10 @@
 // The rest of Keel builds without cgo.
 //
 // A sandbox lives no longer than the process that created it.
-// BoxLite stops and removes it when the provider closes or the process dies.
-// After a restart, Inspect therefore reports an earlier sandbox as absent.
-// Its outputs are gone too, so collect them before the process ends.
+// Close removes every sandbox and its disk.
+// When the process dies instead, the virtual machine stops with it.
+// Its disk then stays under the home directory until the next New on that directory.
+// After a restart, Inspect reports an earlier sandbox as absent, so collect its outputs before.
 //
 // The provider never repeats a create or exec request.
 package boxlite
@@ -24,9 +25,11 @@ import (
 	"io/fs"
 	"os"
 	pathpkg "path"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	sdk "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/nrynss/keel/sandbox"
@@ -34,6 +37,10 @@ import (
 
 // ErrClosed reports a call made after Close.
 var ErrClosed = errors.New("boxlite: provider is closed")
+
+// ErrOutputLost reports that part of the output of a command never reached its writers.
+// The command may have succeeded, but its output is not complete.
+var ErrOutputLost = errors.New("boxlite: output lost")
 
 // workDir is the directory inside the sandbox that relative paths resolve against.
 const workDir = "/workspace"
@@ -44,8 +51,11 @@ const removeRetry = 50 * time.Millisecond
 // killTimeout bounds the kill of a command whose caller stopped waiting.
 const killTimeout = 5 * time.Second
 
-// expiryTimeout bounds the removal of a sandbox whose lifetime ended.
-const expiryTimeout = 30 * time.Second
+// removeTimeout bounds a removal that no caller bounds, and the wait of Close for work left behind.
+const removeTimeout = 30 * time.Second
+
+// maxBacklog bounds the output one command may queue for a writer that lags.
+const maxBacklog = 64 << 20
 
 // signalBase turns a signal number into the exit code a POSIX shell reports for it.
 const signalBase = 128
@@ -80,11 +90,22 @@ type Provider struct {
 	runtime *sdk.Runtime
 	image   string
 
-	mu      sync.Mutex
-	closed  bool
-	closing chan struct{}
-	active  sync.WaitGroup
-	live    map[string]*instance
+	// closing ends when Close begins, and cancels every call in progress.
+	closing context.Context
+	close   context.CancelFunc
+
+	// closed is closed when Close has finished.
+	closed chan struct{}
+
+	mu   sync.Mutex
+	live map[string]*instance
+
+	// active counts calls in progress.
+	active sync.WaitGroup
+
+	// background counts work that outlives the call that began it.
+	// Only a call that active counts may add to it.
+	background sync.WaitGroup
 
 	closeOnce sync.Once
 	closeErr  error
@@ -98,6 +119,9 @@ type instance struct {
 
 	// expiry removes the sandbox at the end of its lifetime. Nil means no limit.
 	expiry *time.Timer
+
+	// removing records that a removal began, which also ends the commands inside.
+	removing bool
 }
 
 // Compile-time check that Provider satisfies the sandbox contract.
@@ -122,39 +146,65 @@ func New(cfg Config) (*Provider, error) {
 	if err != nil {
 		return nil, fmt.Errorf("boxlite: new: open runtime: %w", err)
 	}
+	closing, cancel := context.WithCancel(context.Background())
 	return &Provider{
 		runtime: runtime,
 		image:   cfg.Image,
-		closing: make(chan struct{}),
+		closing: closing,
+		close:   cancel,
+		closed:  make(chan struct{}),
 		live:    make(map[string]*instance),
 	}, nil
 }
 
-// Close stops every sandbox this provider created and releases the runtime.
+// Close removes every sandbox this provider created and releases the runtime.
 // It cancels calls in progress and waits for them to return.
+// A virtual machine that died earlier can hold Close for another 30 seconds.
+// It returns an error when a sandbox could not be removed.
 // A second Close returns the first result.
 func (p *Provider) Close() error {
 	if p == nil || p.runtime == nil {
 		return nil
 	}
 	p.closeOnce.Do(func() {
+		defer close(p.closed)
 		p.mu.Lock()
-		p.closed = true
-		close(p.closing)
+		p.close()
 		p.mu.Unlock()
 		p.active.Wait()
+
 		p.mu.Lock()
 		ids := make([]string, 0, len(p.live))
 		for id := range p.live {
 			ids = append(ids, id)
 		}
 		p.mu.Unlock()
-		for _, id := range ids {
-			p.forget(id)
+		ctx, cancel := context.WithTimeout(context.Background(), removeTimeout)
+		defer cancel()
+		errs := make([]error, len(ids)+1)
+		var removals sync.WaitGroup
+		for i, id := range ids {
+			removals.Go(func() {
+				if err := p.remove(ctx, id); err != nil && !errors.Is(err, sandbox.ErrNotFound) {
+					errs[i] = fmt.Errorf("boxlite: close: sandbox %s: %w", id, err)
+				}
+			})
+		}
+		removals.Wait()
+
+		idle := make(chan struct{})
+		go func() { // ends with the background work, which closing the runtime below cuts short
+			p.background.Wait()
+			close(idle)
+		}()
+		select {
+		case <-idle:
+		case <-ctx.Done():
 		}
 		if err := p.runtime.Close(); err != nil {
-			p.closeErr = fmt.Errorf("boxlite: close: %w", err)
+			errs[len(ids)] = fmt.Errorf("boxlite: close: %w", err)
 		}
+		p.closeErr = errors.Join(errs...)
 	})
 	return p.closeErr
 }
@@ -165,6 +215,7 @@ func (p *Provider) Close() error {
 // Zero leaves the sandbox up until Destroy, Close, or the end of the process.
 // A negative TTL is refused with sandbox.ErrInvalid.
 // A failed start returns the id beside the error, because the sandbox record already exists.
+// When ctx ends before BoxLite names the sandbox, the provider removes that sandbox itself.
 func (p *Provider) Create(ctx context.Context, spec sandbox.CreateSpec) (string, error) {
 	ctx, done, err := p.begin(ctx, "create")
 	if err != nil {
@@ -174,15 +225,7 @@ func (p *Provider) Create(ctx context.Context, spec sandbox.CreateSpec) (string,
 	if spec.TTL < 0 {
 		return "", fmt.Errorf("boxlite: create: %w: TTL must not be negative", sandbox.ErrInvalid)
 	}
-	box, err := p.runtime.Create(ctx, p.image,
-		sdk.WithWorkDir(workDir),
-		sdk.WithEntrypoint("sleep"),
-		sdk.WithCmd("2147483647"),
-		sdk.WithNetwork(sdk.NetworkSpec{
-			Outbound: sdk.OutboundNetworkSpec{Mode: sdk.NetworkModeDisabled},
-			Inbound:  sdk.InboundNetworkSpec{Mode: sdk.NetworkModeDisabled},
-		}),
-	)
+	box, err := p.allocate(ctx)
 	if err != nil {
 		return "", wrap("create", err)
 	}
@@ -197,6 +240,46 @@ func (p *Provider) Create(ctx context.Context, spec sandbox.CreateSpec) (string,
 	return id, nil
 }
 
+// allocate creates one sandbox without starting it.
+func (p *Provider) allocate(ctx context.Context) (*sdk.Box, error) {
+	type result struct {
+		box *sdk.Box
+		err error
+	}
+	results := make(chan result)
+	// The SDK leaves an allocation running when ctx ends, and that keeps the home
+	// directory locked. This goroutine sees it through, so Close can wait for it.
+	// It ends when the allocation does, or when Close gives up and frees the runtime.
+	p.background.Go(func() {
+		box, err := p.runtime.Create(context.WithoutCancel(ctx), p.image,
+			sdk.WithWorkDir(workDir),
+			sdk.WithEntrypoint("sleep"),
+			sdk.WithCmd("2147483647"),
+			sdk.WithNetwork(sdk.NetworkSpec{
+				Outbound: sdk.OutboundNetworkSpec{Mode: sdk.NetworkModeDisabled},
+				Inbound:  sdk.InboundNetworkSpec{Mode: sdk.NetworkModeDisabled},
+			}),
+		)
+		select {
+		case results <- result{box, err}:
+		case <-ctx.Done():
+			if err != nil {
+				return
+			}
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), removeTimeout)
+			defer cancel()
+			_ = p.forceRemove(cleanup, box.ID()) // no caller is left to tell
+			_ = box.Close()                      // the sandbox is gone, so a failed release changes nothing
+		}
+	})
+	select {
+	case r := <-results:
+		return r.box, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // Inspect reports whether the sandbox exists.
 // An absent sandbox returns an error matching sandbox.ErrNotFound.
 func (p *Provider) Inspect(ctx context.Context, id string) (bool, error) {
@@ -205,6 +288,10 @@ func (p *Provider) Inspect(ctx context.Context, id string) (bool, error) {
 		return false, err
 	}
 	defer done()
+	// BoxLite also accepts a prefix of an id or a name, so the exact id is checked here.
+	if _, err := p.box("inspect", id); err != nil {
+		return false, err
+	}
 	if _, err := p.runtime.GetInfo(ctx, id); err != nil {
 		return false, wrap("inspect", err)
 	}
@@ -212,7 +299,7 @@ func (p *Provider) Inspect(ctx context.Context, id string) (bool, error) {
 }
 
 // Put writes body at path, relative to the working directory.
-// It creates missing parent directories and replaces an existing file.
+// It creates missing parent directories, leaves existing ones as they are, and replaces an existing file.
 // It holds the whole body in memory while it copies.
 func (p *Provider) Put(ctx context.Context, id, path string, body io.Reader, executable bool) error {
 	ctx, done, err := p.beginID(ctx, "put", id)
@@ -246,11 +333,22 @@ func (p *Provider) Put(ctx context.Context, id, path string, body io.Reader, exe
 
 // Exec runs one command and streams its output to the two writers.
 // Arguments reach the program unchanged, because no shell takes part.
+// An argument that is not valid UTF-8 is refused with sandbox.ErrInvalid.
+// The command reads an empty standard input.
 // A program that is not in the sandbox exits 127.
 // A command that a signal ends reports 128 plus the signal number, as a POSIX shell does.
+//
+// Exec returns when the command has ended and every process that shares its output has too.
 // When ctx or req.Timeout ends first, Exec kills the command and returns the context error.
 // No writer is called after Exec returns.
-// A writer that blocks holds up the other calls of this provider.
+//
+// Output is text. BoxLite replaces each byte that is not valid UTF-8 with U+FFFD.
+// Write other data to a file and read it with Get.
+// BoxLite keeps the last 1 MiB of output inside the sandbox and drops older output
+// that the host has not read yet. Exec then returns ErrOutputLost.
+// A command that prints no more than that in total never loses any.
+// Exec also returns ErrOutputLost when a writer lags more than 64 MiB behind the command.
+// The first error of a writer ends the command and is returned.
 func (p *Provider) Exec(ctx context.Context, id string, req sandbox.ExecRequest, stdout, stderr io.Writer) (int, error) {
 	ctx, done, err := p.beginID(ctx, "exec", id)
 	if err != nil {
@@ -263,6 +361,9 @@ func (p *Provider) Exec(ctx context.Context, id string, req sandbox.ExecRequest,
 	for _, arg := range req.Argv {
 		if strings.Contains(arg, "\x00") {
 			return 0, fmt.Errorf("boxlite: exec: %w: command argument carries NUL", sandbox.ErrInvalid)
+		}
+		if !utf8.ValidString(arg) {
+			return 0, fmt.Errorf("boxlite: exec: %w: command argument is not valid UTF-8", sandbox.ErrInvalid)
 		}
 	}
 	dir := workDir
@@ -285,11 +386,8 @@ func (p *Provider) Exec(ctx context.Context, id string, req sandbox.ExecRequest,
 		return 0, err
 	}
 
-	// The SDK delivers output on its own goroutine, through C, so nothing orders
-	// those writes before the return for Go. The lock of the gate does, which
-	// lets the caller read its buffers. It also drops output after a cancelled wait.
-	out := &gate{}
-	defer out.shut()
+	out := newRelay()
+	defer out.stop()
 	execution, err := box.StartExecution(ctx, req.Argv[0], req.Argv[1:], &sdk.ExecutionOptions{
 		Stdout:     out.writer(stdout),
 		Stderr:     out.writer(stderr),
@@ -298,19 +396,100 @@ func (p *Provider) Exec(ctx context.Context, id string, req sandbox.ExecRequest,
 	if err != nil {
 		return 0, wrap("exec", err)
 	}
-	defer execution.Close() // releases the handle only, the command has ended or was killed
-	code, err := execution.Wait(ctx)
+	_ = execution.Stdin.Close() // a command that never reads is unaffected, and one that does meets its timeout
+	code, err := p.await(ctx, execution, out)
 	if err != nil {
-		killCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), killTimeout)
-		defer cancel()
-		// Closing the handle also ends the command in v0.18.0, but the SDK does not promise it.
-		_ = execution.Kill(killCtx) // best effort, destroying the sandbox ends the command too
 		return 0, wrap("exec", err)
+	}
+	if code == -1 {
+		// BoxLite reports this for SIGHUP, and also when the sandbox ends under the command.
+		if err := p.stillRunning(ctx, id); err != nil {
+			return 0, wrap("exec", err)
+		}
 	}
 	if code < 0 {
 		code = signalBase - code
 	}
 	return code, nil
+}
+
+// await waits until the command has ended and its output is written.
+// It kills the command when ctx ends or its output fails first.
+// It hands the execution handle to a background release on every path.
+func (p *Provider) await(ctx context.Context, execution *sdk.Execution, out *relay) (int, error) {
+	type result struct {
+		code int
+		err  error
+	}
+	results := make(chan result, 1)
+	waiting := &waitContext{Context: ctx, reached: make(chan struct{})}
+	// Once the command has ended, Wait ignores ctx until its output ends too, and a
+	// child in the background can hold that open. Releasing the handle ends Wait.
+	go func() { // ends with Wait
+		code, err := execution.Wait(waiting)
+		waiting.once.Do(func() { close(waiting.reached) })
+		results <- result{code, err}
+	}()
+	var r result
+	select {
+	case r = <-results:
+	case <-ctx.Done():
+		r.err = ctx.Err()
+	case <-out.failed:
+		r.err = out.failure()
+	}
+	if r.err == nil {
+		r.err = out.flush(ctx)
+	}
+	if r.err != nil {
+		killCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), killTimeout)
+		defer cancel()
+		// The release below kills the command as well, but only after Exec has returned.
+		_ = execution.Kill(killCtx) // best effort, destroying the sandbox ends the command too
+	}
+	// The release can block for minutes after the virtual machine died, so no call
+	// waits for it. It must not begin while Wait still reads the handle.
+	p.background.Go(func() { // ends with the native release
+		<-waiting.reached
+		_ = execution.Close() // Close always returns nil
+	})
+	if r.err != nil {
+		return 0, r.err
+	}
+	return r.code, nil
+}
+
+// waitContext reports when Execution.Wait first asks for Done.
+// Wait has read the native handle for the last time by then.
+type waitContext struct {
+	context.Context
+	once    sync.Once
+	reached chan struct{}
+}
+
+// Done marks the wait as reached.
+func (c *waitContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.reached) })
+	return c.Context.Done()
+}
+
+// stillRunning returns an error when the sandbox ended or is being removed.
+func (p *Provider) stillRunning(ctx context.Context, id string) error {
+	p.mu.Lock()
+	entry, ok := p.live[id]
+	removed := !ok || entry.removing
+	p.mu.Unlock()
+	if removed {
+		return fmt.Errorf("the sandbox was removed under the command: %w", sandbox.ErrNotFound)
+	}
+	info, err := p.runtime.GetInfo(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !info.Running {
+		return errors.New("the sandbox stopped under the command")
+	}
+	return nil
 }
 
 // Get returns the bytes of the regular file at path, relative to the working directory.
@@ -335,7 +514,7 @@ func (p *Provider) Get(ctx context.Context, id, path string) (io.ReadCloser, err
 	stop := context.AfterFunc(ctx, func() {
 		_ = writer.CloseWithError(wrap("get", ctx.Err())) // CloseWithError always returns nil
 	})
-	go func() {
+	go func() { // ends with the copy, which ends when ctx does or the pipe closes
 		defer done()
 		defer stop()
 		err := box.CopyOutStream(ctx, pathpkg.Join(workDir, path), writer)
@@ -346,11 +525,16 @@ func (p *Provider) Get(ctx context.Context, id, path string) (io.ReadCloser, err
 	}()
 	archive := tar.NewReader(reader)
 	header, err := archive.Next()
+	if err == io.EOF { // BoxLite leaves a pipe, a socket or a device out of the archive
+		_ = reader.Close() // PipeReader.Close always returns nil
+		return nil, fmt.Errorf("boxlite: get: %w: %s is not a regular file", sandbox.ErrInvalid, path)
+	}
 	if err != nil {
 		_ = reader.Close() // PipeReader.Close always returns nil
 		return nil, fmt.Errorf("boxlite: get: read archive: %w", err)
 	}
-	if header.Typeflag != tar.TypeReg {
+	// A file with holes arrives as a sparse entry, and the reader fills the holes with zeros.
+	if header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeGNUSparse {
 		_ = reader.Close() // PipeReader.Close always returns nil
 		return nil, fmt.Errorf("boxlite: get: %w: %s is not a regular file", sandbox.ErrInvalid, path)
 	}
@@ -361,28 +545,70 @@ func (p *Provider) Get(ctx context.Context, id, path string) (io.ReadCloser, err
 // An absent sandbox returns an error matching sandbox.ErrNotFound.
 // BoxLite refuses to remove a sandbox that is still starting.
 // Destroy then tries again until the start settles or ctx ends.
+// Close removes every sandbox too, so a Destroy during or after it waits for Close
+// and then reports the sandbox as absent.
 func (p *Provider) Destroy(ctx context.Context, id string) error {
+	err := p.destroy(ctx, id)
+	if err == nil || p == nil || p.runtime == nil || p.closing.Err() == nil {
+		return err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-p.closed:
+	case <-ctx.Done():
+		return err
+	}
+	if _, absent := p.box("destroy", id); absent != nil {
+		return absent
+	}
+	return err
+}
+
+// destroy is Destroy for an open provider.
+func (p *Provider) destroy(ctx context.Context, id string) error {
 	ctx, done, err := p.beginID(ctx, "destroy", id)
 	if err != nil {
 		return err
 	}
 	defer done()
+	if err := p.remove(ctx, id); err != nil {
+		return wrap("destroy", err)
+	}
+	return nil
+}
+
+// remove removes a sandbox this provider created and forgets it.
+func (p *Provider) remove(ctx context.Context, id string) error {
+	p.mu.Lock()
+	entry, ok := p.live[id]
+	if ok {
+		entry.removing = true
+	}
+	p.mu.Unlock()
+	if !ok {
+		return sandbox.ErrNotFound
+	}
+	err := p.forceRemove(ctx, id)
+	if err == nil || sdk.IsNotFound(err) {
+		p.forget(id)
+	}
+	return err
+}
+
+// forceRemove removes a sandbox, and tries again while it still starts.
+func (p *Provider) forceRemove(ctx context.Context, id string) error {
 	for {
 		err := p.runtime.ForceRemove(ctx, id)
-		if err == nil || sdk.IsNotFound(err) {
-			p.forget(id)
-		}
-		if err == nil {
-			return nil
-		}
-		if !sdk.IsInvalidState(err) {
-			return wrap("destroy", err)
+		if err == nil || !sdk.IsInvalidState(err) {
+			return err
 		}
 		timer := time.NewTimer(removeRetry)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return fmt.Errorf("boxlite: destroy: %w: %w", ctx.Err(), err)
+			return fmt.Errorf("%w: %w", ctx.Err(), err)
 		case <-timer.C:
 		}
 	}
@@ -399,21 +625,14 @@ func (p *Provider) begin(ctx context.Context, op string) (context.Context, func(
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed {
+	if p.closing.Err() != nil {
 		return nil, nil, fmt.Errorf("boxlite: %s: %w", op, ErrClosed)
 	}
 	p.active.Add(1)
 	ctx, cancel := context.WithCancel(ctx)
-	finished := make(chan struct{})
-	go func() {
-		select {
-		case <-p.closing:
-			cancel()
-		case <-finished:
-		}
-	}()
+	stop := context.AfterFunc(p.closing, cancel)
 	return ctx, func() {
-		close(finished)
+		stop()
 		cancel()
 		p.active.Done()
 	}, nil
@@ -455,7 +674,7 @@ func (p *Provider) expireAfter(id string, ttl time.Duration) {
 		return
 	}
 	entry.expiry = time.AfterFunc(ttl, func() {
-		ctx, cancel := context.WithTimeout(context.Background(), expiryTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), removeTimeout)
 		defer cancel()
 		_ = p.Destroy(ctx, id) // no caller is left to tell, and closing the provider removes it
 	})
@@ -492,57 +711,151 @@ func (f *file) Close() error {
 	return f.pipe.Close()
 }
 
-// gate passes output through until it shuts.
-type gate struct {
-	mu   sync.Mutex
-	done bool
+// lossNotice matches what BoxLite puts into an output stream in place of output it lost.
+// BoxLite delivers each notice as a chunk of its own. The Go SDK has no other sign of a loss.
+// A command that prints exactly such a chunk is reported as a loss too, which is the safe side.
+var lossNotice = regexp.MustCompile(`^(\[boxlite\] (stdout|stderr) output dropped [0-9]+ bytes\r\n$|Attach (stream error|failed): (status|code): )`)
+
+// relay carries the output of one command to the writers of its caller.
+// The SDK delivers the output of every command on one goroutine, and BoxLite drops
+// output while that goroutine is blocked. The relay therefore queues each chunk and
+// writes it on a goroutine of its own.
+type relay struct {
+	// failed is closed when the first failure is recorded.
+	failed chan struct{}
+
+	// done is closed when the last write has returned.
+	done chan struct{}
+
+	mu       sync.Mutex
+	changed  *sync.Cond
+	queue    []chunk
+	size     int
+	err      error
+	finished bool // no more output comes, so an empty queue ends the relay
+	stopped  bool // the caller stopped waiting, so queued output is dropped
 }
 
-// shut waits for a write in progress and drops every later one.
-func (g *gate) shut() {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.done = true
+// chunk is one piece of output and where it goes.
+type chunk struct {
+	w    io.Writer
+	data []byte
 }
 
-// writer returns w behind the gate. A nil w discards.
-func (g *gate) writer(w io.Writer) io.Writer {
+// newRelay starts a relay. The caller must stop it.
+func newRelay() *relay {
+	r := &relay{failed: make(chan struct{}), done: make(chan struct{})}
+	r.changed = sync.NewCond(&r.mu)
+	go r.run() // ends at stop, or at flush once the queue is empty
+	return r
+}
+
+// writer returns a writer that queues output for w. A nil w discards.
+func (r *relay) writer(w io.Writer) io.Writer {
 	if w == nil {
 		w = io.Discard
 	}
-	return gatedWriter{gate: g, w: w}
+	return relayWriter{relay: r, w: w}
 }
 
-// gatedWriter is one output stream behind a gate.
-type gatedWriter struct {
-	gate *gate
-	w    io.Writer
+// relayWriter is one output stream of a relay.
+type relayWriter struct {
+	relay *relay
+	w     io.Writer
 }
 
-// Write forwards b while the gate is open.
-func (w gatedWriter) Write(b []byte) (int, error) {
-	w.gate.mu.Lock()
-	defer w.gate.mu.Unlock()
-	if w.gate.done {
-		return len(b), nil
+// Write queues a copy of b and never blocks on the writer of the caller.
+func (w relayWriter) Write(b []byte) (int, error) {
+	r := w.relay
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case r.stopped || r.err != nil:
+	case lossNotice.Match(b):
+		r.fail(fmt.Errorf("%w: %s", ErrOutputLost, bytes.TrimSpace(b)))
+	case r.size+len(b) > maxBacklog:
+		r.fail(fmt.Errorf("%w: a writer lags more than %d bytes behind the command", ErrOutputLost, maxBacklog))
+	default:
+		r.queue = append(r.queue, chunk{w: w.w, data: bytes.Clone(b)})
+		r.size += len(b)
+		r.changed.Broadcast()
 	}
-	return w.w.Write(b)
+	return len(b), nil
+}
+
+// fail records the first failure. The caller holds the lock.
+func (r *relay) fail(err error) {
+	if r.err == nil {
+		r.err = err
+		close(r.failed)
+	}
+}
+
+// failure returns the first failure.
+func (r *relay) failure() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.err
+}
+
+// run writes queued output until the relay ends.
+func (r *relay) run() {
+	defer close(r.done)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for {
+		for len(r.queue) == 0 && !r.finished && !r.stopped {
+			r.changed.Wait()
+		}
+		if r.stopped || len(r.queue) == 0 {
+			return
+		}
+		next := r.queue[0]
+		r.queue[0] = chunk{}
+		r.queue = r.queue[1:]
+		r.mu.Unlock()
+		_, err := next.w.Write(next.data)
+		r.mu.Lock()
+		r.size -= len(next.data)
+		if err != nil {
+			r.fail(fmt.Errorf("write output: %w", err))
+			return
+		}
+	}
+}
+
+// flush waits until all output is written. It returns the first failure or the error of ctx.
+func (r *relay) flush(ctx context.Context) error {
+	r.mu.Lock()
+	r.finished = true
+	r.changed.Broadcast()
+	r.mu.Unlock()
+	select {
+	case <-r.done:
+	case <-r.failed:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return r.failure()
+}
+
+// stop drops queued output and waits for a write in progress.
+// The wait also orders every write before the return, so the caller may read its buffers.
+func (r *relay) stop() {
+	r.mu.Lock()
+	r.stopped = true
+	r.queue = nil
+	r.changed.Broadcast()
+	r.mu.Unlock()
+	<-r.done
 }
 
 // archiveFile builds a tar that holds one file at the absolute path name.
-// The archive lists every parent directory first, so unpacking at the root creates them.
+// It lists no directory. BoxLite creates missing parents, and an entry would reset the mode of an existing one.
 func archiveFile(name string, data []byte, executable bool) (io.Reader, error) {
 	name = strings.TrimPrefix(name, "/")
 	var buf bytes.Buffer
 	w := tar.NewWriter(&buf)
-	for i, r := range name {
-		if r != '/' {
-			continue
-		}
-		if err := w.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: name[:i+1], Mode: 0o755}); err != nil {
-			return nil, fmt.Errorf("archive directory: %w", err)
-		}
-	}
 	mode := int64(0o644)
 	if executable {
 		mode = 0o755

@@ -518,7 +518,11 @@ Linux needs read and write access to `/dev/kvm`, which many cloud machines do no
 
 A sandbox has no network. BoxLite v0.18.0 crashes the virtual machine on a host name lookup when the host resolves names through certain system plugins, so the provider offers no network option yet.
 
-A sandbox ends with the process that made it. After a crash or a restart, `Inspect` reports it as absent and its outputs are gone. One home directory serves one process at a time.
+A sandbox ends with the process that made it, and `Close` removes its disk. After a crash the disk stays under the home directory until the next `New` there. `Inspect` reports a sandbox of an earlier process as absent. One home directory serves one process at a time.
+
+Command output is text here. BoxLite replaces bytes that are not valid UTF-8. It also drops output once a command is more than 1 MiB ahead of the host, and the run then fails with `boxlite.ErrOutputLost`. Write large or binary results to a file and name it in `Outputs`.
+
+A command that leaves a process in the background with its output still open does not end before its timeout. Redirect the output of such a process.
 
 On Linux, BoxLite v0.18.0 leaves one empty control group behind for each sandbox, under `boxlite` in the control group of the user. They go away when the machine restarts, and `rmdir` removes them earlier.
 

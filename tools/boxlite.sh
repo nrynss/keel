@@ -52,7 +52,14 @@ found=$(go list -m -f '{{.Version}}' "$sdk_module") || fail "native library" "go
 [ "$(go env GOOS)/$(go env GOARCH)" = "linux/amd64" ] || fail "native library" "this gate runs on linux/amd64 only"
 go mod download || fail "native library" "the modules could not be downloaded"
 sdk_dir=$(go list -m -f '{{.Dir}}' "$sdk_module")
-if [ ! -f "$sdk_dir/libboxlite.a" ]; then
+library_ok() {
+    [ -f "$sdk_dir/libboxlite.a" ] \
+        && echo "${library_sha256}  $sdk_dir/libboxlite.a" | sha256sum -c --status -
+}
+# One run installs at a time. A partial or foreign library is replaced, not trusted.
+exec 9<"$sdk_dir"
+flock 9
+if ! library_ok; then
     curl -fsSL --retry 3 -o "$tmp/archive.tar.gz" \
         "https://github.com/boxlite-ai/boxlite/releases/download/${sdk_version}/${archive}.tar.gz" \
         || fail "native library" "the download failed"
@@ -60,13 +67,15 @@ if [ ! -f "$sdk_dir/libboxlite.a" ]; then
         || fail "native library" "the archive does not match its pinned digest"
     tar -xzf "$tmp/archive.tar.gz" -C "$tmp"
     # The module cache is read only, and the SDK links the library from there.
+    # The rename makes the library appear whole or not at all.
+    trap 'rm -f "$sdk_dir/libboxlite.a.partial"; chmod u-w "$sdk_dir"; rm -rf "$tmp"' EXIT
     chmod u+w "$sdk_dir"
     install -D -m 0644 "$tmp/$archive/include/boxlite.h" "$sdk_dir/include/boxlite.h"
-    install -m 0644 "$tmp/$archive/lib/libboxlite.a" "$sdk_dir/libboxlite.a"
-    chmod u-w "$sdk_dir"
+    install -m 0644 "$tmp/$archive/lib/libboxlite.a" "$sdk_dir/libboxlite.a.partial"
+    mv -f "$sdk_dir/libboxlite.a.partial" "$sdk_dir/libboxlite.a"
+    library_ok || fail "native library" "the installed library does not match its pinned digest"
 fi
-echo "${library_sha256}  $sdk_dir/libboxlite.a" | sha256sum -c --quiet - \
-    || fail "native library" "the installed library does not match its pinned digest"
+flock -u 9
 echo "ok"
 
 echo "== boxlite go.mod =="
