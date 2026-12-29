@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -174,6 +175,42 @@ func TestAnUnseekableSourcePersistsWithALength(t *testing.T) {
 	}
 	if len(leftovers) != 0 {
 		t.Fatalf("%d spool files survived the write", len(leftovers))
+	}
+}
+
+// TestASeekableSourceWritesOverPlainHTTP writes a file from part way through
+// to an endpoint without TLS. The SDK then hashes the body before it sends it,
+// so it has to seek back. The caller's file must stay open.
+func TestASeekableSourceWritesOverPlainHTTP(t *testing.T) {
+	fake, _, _ := newFakeS3(t, time.Now)
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	b := openBackend(t, srv.URL, srv.Client())
+	src, err := os.Create(filepath.Join(t.TempDir(), "src"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	body := deterministic(100_000)
+	if _, err := src.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	const skip = 10
+	if _, err := src.Seek(skip, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	n, err := b.Write(t.Context(), "blob", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := int64(len(body) - skip); n != want {
+		t.Errorf("Write reported %d bytes, want %d", n, want)
+	}
+	if !bytes.Equal(fake.bodyOf("blob"), body[skip:]) {
+		t.Error("the service holds other bytes than the source had left")
+	}
+	if _, err := src.Stat(); err != nil {
+		t.Errorf("Write closed the caller's file: %v", err)
 	}
 }
 

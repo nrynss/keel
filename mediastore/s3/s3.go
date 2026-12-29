@@ -252,16 +252,19 @@ func (b *Backend) writeSeekable(ctx context.Context, blobID string, src lengthed
 	if _, err := src.Seek(pos, io.SeekStart); err != nil {
 		return 0, fmt.Errorf("s3: write %s: length: %w", blobID, err)
 	}
-	counted := &countingReader{r: src}
+	size = max(size-pos, 0)
 	if _, err := b.client.PutObject(ctx, &s3sdk.PutObjectInput{
-		Bucket:        aws.String(b.bucket),
-		Key:           aws.String(blobID),
-		Body:          counted,
-		ContentLength: aws.Int64(max(size-pos, 0)),
+		Bucket: aws.String(b.bucket),
+		Key:    aws.String(blobID),
+		// The body keeps Seek, because the SDK hashes it first over plain
+		// http and must rewind. It hides Close, because the transport would
+		// close a file that belongs to the caller.
+		Body:          struct{ io.ReadSeeker }{src},
+		ContentLength: aws.Int64(size),
 	}); err != nil {
 		return 0, fmt.Errorf("s3: write %s: put: %w", blobID, err)
 	}
-	return counted.n, nil
+	return size, nil
 }
 
 // writeSpooled puts a source that cannot name its own length. The
@@ -412,19 +415,6 @@ func validKey(name string) bool {
 		return false
 	}
 	return !strings.Contains(name, "/")
-}
-
-// countingReader counts the bytes a put streamed, which is the size
-// the store records on the row.
-type countingReader struct {
-	r io.Reader
-	n int64
-}
-
-func (c *countingReader) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	c.n += int64(n)
-	return n, err
 }
 
 // objectReader reads one object through ranged gets. Open learns the
