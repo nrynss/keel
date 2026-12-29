@@ -714,6 +714,18 @@ func TestOpenOfAnAbsentIDMatchesNotFound(t *testing.T) {
 	}
 }
 
+// TestANilClientServesRequests leaves Config.Client unset, as the README
+// example does, and completes a request on the client the SDK builds.
+func TestANilClientServesRequests(t *testing.T) {
+	fake, _, _ := newFakeS3(t, time.Now)
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	b := openBackend(t, srv.URL, nil)
+	if _, err := b.Open(t.Context(), "absent"); !errors.Is(err, mediastore.ErrNotFound) {
+		t.Errorf("got %v, want ErrNotFound from the service", err)
+	}
+}
+
 // TestARefusedReadIsAFaultAndNotAnAbsence pins outage versus absence.
 // A permission fault on an object the service holds must stay a fault,
 // so no caller can mistake a dead or refused service for a deleted

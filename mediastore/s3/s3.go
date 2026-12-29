@@ -146,7 +146,11 @@ func Open(_ context.Context, cfg Config) (*Backend, error) {
 		// repeating belongs to the store's caller, not to the client
 		// underneath it.
 		RetryMaxAttempts: 1,
-		HTTPClient:       cfg.Client,
+	}
+	// A nil *http.Client stored in the interface field would no longer
+	// compare equal to nil, and the SDK would call it.
+	if cfg.Client != nil {
+		awsCfg.HTTPClient = cfg.Client
 	}
 	client := s3sdk.NewFromConfig(awsCfg, func(o *s3sdk.Options) {
 		o.UsePathStyle = cfg.PathStyle
