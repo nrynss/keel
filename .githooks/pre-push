@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Run every check on the commit being pushed.
+# The gate reads the checkout, so the push must carry the checked out commit and
+# no tracked file may differ from it. A commit the remote already holds passed
+# before, so a tag on it or a deleted branch needs no second run.
+set -euo pipefail
+
+remote=$1
+head=$(git rev-parse HEAD)
+needed=0
+while read -r _ local_oid remote_ref _; do
+    if [[ "$local_oid" =~ ^0+$ ]]; then
+        continue
+    fi
+    commit=$(git rev-parse "${local_oid}^{commit}")
+    if [ -n "$(git for-each-ref --contains "$commit" --count=1 "refs/remotes/${remote}/")" ]; then
+        continue
+    fi
+    if [ "$commit" != "$head" ]; then
+        echo "FAIL pre-push: ${remote_ref} is not the checked out commit, push it from its own checkout" >&2
+        exit 1
+    fi
+    needed=1
+done
+if [ "$needed" = 0 ]; then
+    exit 0
+fi
+if ! git diff --quiet HEAD --; then
+    echo "FAIL pre-push: tracked files differ from the commit, commit or stash them first" >&2
+    exit 1
+fi
+
+root=$(git rev-parse --show-toplevel)
+# Git exports its own variables to a hook, and the tests must not inherit them.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+cd "$root"
+KEEL_REQUIRE_FFMPEG=1 tools/check.sh

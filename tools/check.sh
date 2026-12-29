@@ -2,6 +2,10 @@
 # Keel quality gate.
 # One script runs every check so the workstation and CI never drift apart.
 # It exits 1 and names the first failed check.
+#
+# tools/check.sh runs all fourteen checks. The pre-push hook and a release use it.
+# tools/check.sh --quick runs only the checks that compile nothing: gofmt and
+# the two content scans. The pre-commit hook and ordinary pull requests use it.
 
 set -euo pipefail
 
@@ -17,6 +21,18 @@ fail() {
     echo "FAIL $1: $2" >&2
     exit 1
 }
+
+quick=0
+case "${1:-}" in
+    "") ;;
+    --quick) quick=1 ;;
+    *) fail setup "unknown argument $1, the only one is --quick" ;;
+esac
+
+# Use the Go version go.mod names, as CI does. A newer local toolchain writes
+# export data the pinned staticcheck cannot read.
+GOTOOLCHAIN="go$(awk '$1 == "go" { print $2; exit }' go.mod)"
+export GOTOOLCHAIN
 
 header() {
     echo "== check $1 =="
@@ -104,9 +120,15 @@ passed
 
 # A fresh module has no packages yet, and the compiled checks below need one.
 # go list may fail or warn on an empty module, so capture its output without failing.
-packages=$(go list ./... 2>/dev/null || true)
+packages=
+if [ "$quick" = 0 ]; then
+    packages=$(go list ./... 2>/dev/null || true)
+fi
 
-if [ -n "$packages" ]; then
+if [ "$quick" = 1 ]; then
+    echo "== checks 2 to 5 (go vet, staticcheck, build, test) =="
+    echo "quick run, skipping"
+elif [ -n "$packages" ]; then
     # Check 2: the Go vet suite passes.
     header "2/14 go vet"
     go vet ./... || fail "2/14 go vet" "go vet found problems"
@@ -166,6 +188,11 @@ if [ "${#scanned_files[@]}" -gt 0 ]; then
     fi
 fi
 passed
+
+if [ "$quick" = 1 ]; then
+    echo "quick checks passed, run tools/check.sh for the rest"
+    exit 0
+fi
 
 # Third-party modules stay behind named package prefixes.
 # Each row is a module path and the import-path globs allowed to depend on it.

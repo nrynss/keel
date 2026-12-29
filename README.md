@@ -1451,12 +1451,23 @@ on v0, a minor release may break it. Once v1 lands, a breaking change needs a ma
 ./tools/check.sh
 ```
 
-That runs the same fourteen checks CI runs. Five of them walk the dependency edges, keeping SQLite
+That runs all fourteen checks, with the Go version `go.mod` names. Five of them walk the dependency edges, keeping SQLite
 and its driver chain, the TOML parser, the PDF library and the object storage client inside their packages.
 The rest cover formatting, vet, staticcheck, a `CGO_ENABLED=0` build, the race-enabled tests, the two
 content scans, the convention checker and the frozen-API diff. It needs
 `ffmpeg` and `ffprobe` on `PATH` for the media tests. The Packages table is verified against
 `go list` package for package at every landing, so the table and the module cannot drift.
+
+The checks run on your machine through two git hooks. Turn them on once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+The pre-commit hook runs `./tools/check.sh --quick`, which covers formatting and the content scans.
+The pre-push hook runs every check on the commit you push. CI runs the quick checks on an ordinary
+pull request. It builds and tests only on a pull request from a `release-*` branch, or when started
+by hand.
 
 ## License
 
