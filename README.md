@@ -23,6 +23,7 @@ if you use it. Pin ffmpeg 9.0.1: the media tests and CI assert durations exactly
 and other versions may differ by milliseconds. For example, install the static build with
 `docker create mwader/static-ffmpeg:9.0.1`, then `docker cp` both binaries out of it. Everything
 else is pure Go, and `CGO_ENABLED=0` builds the whole module.
+`sandbox/boxlite` is a separate module that needs cgo, and only its users download it.
 
 ## Packages
 
@@ -64,6 +65,7 @@ else is pure Go, and `CGO_ENABLED=0` builds the whole module.
 | `identity` | Guest sessions resolved from a signed cookie or a bearer token, sign-in by emailed code or an external provider, guest upgrade with a conflict rule, and account deletion as one resumable job |
 | `sandbox` | One bounded workload in a fresh provider environment, with staged inputs, streamed output, declared artifacts collected after a zero exit, and destruction on an independent context when the id is known |
 | `sandbox/sandcovery` | The Sandcovery REST provider for sandbox, with one-shot create and exec requests, streamed output, and chmod staging for executables |
+| `sandbox/boxlite` | The embedded BoxLite provider for sandbox, with one local KVM micro VM per run and no network, in its own module because it needs cgo |
 
 The table lists the packages an application imports, and the paragraph below it names the SQLite
 store packages. The one exception is `tools/conventions`, which serves this repository's own
@@ -489,6 +491,38 @@ res, err := runner.Run(ctx, sandbox.Request{
 The sandbox id reaches `OnID` the moment the provider allocates it. Persist it there, and a later process can call `Inspect` and `Destroy` on the runner to reconcile the same sandbox. Run destroys the sandbox on every path once the id is known. Destruction runs on a bounded context without the caller's cancellation. A cleanup failure returns in `Result.CleanupErr` beside the primary error. Limits bound the run time, each input, each captured stream, and each artifact plus the collected total.
 
 `sandbox/sandcovery` implements that provider over the Sandcovery REST API. It POSIX single-quotes each argv element into one shell command string. It never repeats a create or exec request inside the provider, so a lost reply stays unknown until the caller reconciles it.
+
+### Run the workload in a local micro VM
+
+`sandbox/boxlite` implements the same provider over the embedded [BoxLite](https://github.com/boxlite-ai/boxlite) runtime. Each run gets its own virtual machine on this host. It needs no account, no daemon and no root.
+
+```bash
+go get github.com/nrynss/keel/sandbox/boxlite@v0.1.0
+go run github.com/boxlite-ai/boxlite/sdks/go/cmd/setup
+```
+
+The second command downloads BoxLite's native library of about 200 MB into the module cache. It does not verify a checksum. `tools/boxlite.sh` shows the same step with a pinned digest. A program that links the library grows by about 140 MB.
+
+```go
+provider, err := boxlite.New(boxlite.Config{
+	HomeDir: "/var/lib/myapp/boxlite",
+	Image:   "docker.io/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f",
+})
+if err != nil {
+	return err
+}
+defer provider.Close()
+```
+
+Linux needs read and write access to `/dev/kvm`, which many cloud machines do not offer. The gate covers `linux/amd64` only. BoxLite also supports Apple Silicon, which Keel does not test.
+
+A sandbox has no network. BoxLite v0.18.0 crashes the virtual machine on a host name lookup when the host resolves names through certain system plugins, so the provider offers no network option yet.
+
+A sandbox ends with the process that made it. After a crash or a restart, `Inspect` reports it as absent and its outputs are gone. One home directory serves one process at a time.
+
+On Linux, BoxLite v0.18.0 leaves one empty control group behind for each sandbox, under `boxlite` in the control group of the user. They go away when the machine restarts, and `rmdir` removes them earlier.
+
+BoxLite sends usage reports to its vendor by default. `New` turns them off by setting `BOXLITE_TELEMETRY=off` for the whole process. Set `Config.UsageReports` to leave the environment as it is.
 
 ### Process a file with a job and progress
 
@@ -1457,6 +1491,11 @@ The rest cover formatting, vet, staticcheck, a `CGO_ENABLED=0` build, the race-e
 content scans, the convention checker and the frozen-API diff. It needs
 `ffmpeg` and `ffprobe` on `PATH` for the media tests. The Packages table is verified against
 `go list` package for package at every landing, so the table and the module cannot drift.
+
+`sandbox/boxlite` is its own module, so that script does not compile it. `./tools/boxlite.sh` fetches
+its native library against a pinned digest and runs vet, staticcheck, the convention checker and the
+tests there. It needs `linux/amd64` and a usable `/dev/kvm`. The module has its own tags, in the form
+`sandbox/boxlite/vX.Y.Z`, and no record under `api/`.
 
 ## License
 
