@@ -78,34 +78,44 @@ consumer_re='thutapi|ajilamu|reprise|dev-diary'
 # and numbered notes about invariants or rounds.
 plan_re='\bT[0-9]+(\.[0-9]+)?[a-z]?\b|\bP[0-9]+\b|plan\.md|project\.md|handoff\.md|§|invariant [0-9]+|round[0-9]+'
 
+# A commit carries the index, not the working tree. Check 1 and the two content
+# scans therefore read a copy of the tracked files at their index bytes. They
+# judge nothing else: not the worktree copies, and not the gitignored probe
+# files the worktree happens to hold.
+index_copy=$(mktemp -d)
+api_tmp=
+trap 'rm -rf "$index_copy" "$api_tmp"' EXIT
+git checkout-index -a --prefix="$index_copy/" || fail setup "the tracked files could not be copied"
+
 # scan prints the tracked files whose content matches the pattern in $2.
-# It reads the index, because a commit carries the index and not the worktree.
-# git grep exits 1 for no match, and any higher status is a real failure.
+# grep exits 1 for no match, and xargs reports that as 123. A read error also
+# writes to stderr, so the scan fails on any output there.
 scan() {
-    local label=$1 pattern=$2 status=0 path
+    local label=$1 pattern=$2 path errors
     local -a exempt=()
     for path in "${excluded_paths[@]}"; do
-        exempt+=(":(exclude,top,literal)${path}")
+        exempt+=(! -path "./$path")
     done
-    git grep --cached -l -i -E -I -e "$pattern" -- . "${exempt[@]}" || status=$?
-    [ "$status" -le 1 ] || fail "$label" "git grep failed"
+    errors="$index_copy.errors"
+    (
+        cd "$index_copy"
+        find . -type f "${exempt[@]}" -print0 \
+            | xargs -0 -r grep -l -i -E -I -e "$pattern" -- 2> "$errors" | sed 's|^\./||'
+    ) || true
+    if [ -s "$errors" ]; then
+        cat "$errors" >&2
+        rm -f "$errors"
+        fail "$label" "grep failed"
+    fi
+    rm -f "$errors"
 }
 
-# Check 1: every Go file the commit carries stays gofmt clean at the index
-# bytes. A commit carries the index, not the working tree, so the check
-# materializes exactly the tracked Go files, at their index bytes, into a
-# temporary directory and runs gofmt over those copies. It judges nothing
-# else: not the worktree copies, and not the gitignored probe files the
-# worktree happens to hold.
+# Check 1: every Go file the commit carries stays gofmt clean.
 header "1/14 gofmt"
 gofmt="$(go env GOROOT)/bin/gofmt"
-gofmt_tmp=$(mktemp -d)
-api_tmp=
-trap 'rm -rf "$gofmt_tmp" "$api_tmp"' EXIT
-git ls-files -z -- '*.go' | git checkout-index -z --prefix="$gofmt_tmp/" --stdin
 if ! unformatted=$(
-    cd "$gofmt_tmp"
-    find . -type f -print0 | xargs -0 -r "$gofmt" -l | sed 's|^\./||'
+    cd "$index_copy"
+    find . -type f -name '*.go' -print0 | xargs -0 -r "$gofmt" -l | sed 's|^\./||'
 ); then
     fail "1/14 gofmt" "gofmt could not read the indexed copies"
 fi
@@ -160,7 +170,7 @@ else
     echo "no packages yet, skipping"
 fi
 
-# Both content scans pass -I to git grep so they judge file content and not file names.
+# Both content scans pass -I to grep so they judge file content and not file names.
 # Grep treats a file holding a NUL byte as binary and as if it held no matches.
 # The binary fixtures carry every short byte sequence by chance, and chance is not a citation.
 # A text file named *.bin holds real words, and grep still scans it.
