@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -174,6 +175,100 @@ func TestAnUnseekableSourcePersistsWithALength(t *testing.T) {
 	}
 	if len(leftovers) != 0 {
 		t.Fatalf("%d spool files survived the write", len(leftovers))
+	}
+}
+
+// TestASeekableSourceWritesOverPlainHTTP writes a file from part way through
+// to an endpoint without TLS. The SDK then hashes the body before it sends it,
+// so it has to seek back. The caller's file must stay open.
+func TestASeekableSourceWritesOverPlainHTTP(t *testing.T) {
+	fake, _, _ := newFakeS3(t, time.Now)
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	b := openBackend(t, srv.URL, srv.Client())
+	src, err := os.Create(filepath.Join(t.TempDir(), "src"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	body := deterministic(100_000)
+	if _, err := src.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	const skip = 10
+	if _, err := src.Seek(skip, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	n, err := b.Write(t.Context(), "blob", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := int64(len(body) - skip); n != want {
+		t.Errorf("Write reported %d bytes, want %d", n, want)
+	}
+	if !bytes.Equal(fake.bodyOf("blob"), body[skip:]) {
+		t.Error("the service holds other bytes than the source had left")
+	}
+	if _, err := src.Stat(); err != nil {
+		t.Errorf("Write closed the caller's file: %v", err)
+	}
+}
+
+// resizedSource is a source whose length changes to next right after the first
+// measurement, the way a file does while another process writes it.
+type resizedSource struct {
+	*bytes.Reader
+	next []byte
+}
+
+func (r *resizedSource) Seek(offset int64, whence int) (int64, error) {
+	n, err := r.Reader.Seek(offset, whence)
+	if whence == io.SeekEnd && r.next != nil {
+		r.Reset(r.next)
+		r.next = nil
+	}
+	return n, err
+}
+
+// TestWriteReportsTheSizeTheServiceHolds changes the length of the source
+// during the put. A grown source stores the length measured first, and a
+// shrunk one is an error.
+func TestWriteReportsTheSizeTheServiceHolds(t *testing.T) {
+	fake, endpoint, client := newFakeS3(t, time.Now)
+	plain := httptest.NewServer(fake)
+	defer plain.Close()
+	body := deterministic(1005)
+	for scheme, b := range map[string]*Backend{
+		"https": openBackend(t, endpoint, client),
+		"http":  openBackend(t, plain.URL, plain.Client()),
+	} {
+		n, err := b.Write(t.Context(), "grown-"+scheme, &resizedSource{bytes.NewReader(body[:1000]), body})
+		if err != nil || n != 1000 {
+			t.Errorf("%s: a grown source gave %d, %v, want 1000 and no error", scheme, n, err)
+		}
+		if !bytes.Equal(fake.bodyOf("grown-"+scheme), body[:1000]) {
+			t.Errorf("%s: the service holds other bytes than Write reported", scheme)
+		}
+		if n, err := b.Write(t.Context(), "shrunk-"+scheme, &resizedSource{bytes.NewReader(body[:1000]), body[:400]}); err == nil {
+			t.Errorf("%s: a shrunk source gave %d and no error", scheme, n)
+		}
+	}
+}
+
+// TestASourcePastItsEndStoresAnEmptyObject hands over a source positioned past
+// its end. The put still names its length, which the double requires.
+func TestASourcePastItsEndStoresAnEmptyObject(t *testing.T) {
+	fake, endpoint, client := newFakeS3(t, time.Now)
+	b := openBackend(t, endpoint, client)
+	src := bytes.NewReader(make([]byte, 10))
+	if _, err := src.Seek(15, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := b.Write(t.Context(), "blob", src); n != 0 || err != nil {
+		t.Fatalf("got %d, %v, want an empty object", n, err)
+	}
+	if !fake.holds("blob") || len(fake.bodyOf("blob")) != 0 {
+		t.Error("the service does not hold an empty object")
 	}
 }
 

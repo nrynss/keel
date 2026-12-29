@@ -256,16 +256,16 @@ func (b *Backend) writeSeekable(ctx context.Context, blobID string, src lengthed
 	if _, err := src.Seek(pos, io.SeekStart); err != nil {
 		return 0, fmt.Errorf("s3: write %s: length: %w", blobID, err)
 	}
-	counted := &countingReader{r: src}
+	size = max(size-pos, 0)
 	if _, err := b.client.PutObject(ctx, &s3sdk.PutObjectInput{
 		Bucket:        aws.String(b.bucket),
 		Key:           aws.String(blobID),
-		Body:          counted,
-		ContentLength: aws.Int64(max(size-pos, 0)),
+		Body:          &window{src: src, start: pos, size: size},
+		ContentLength: aws.Int64(size),
 	}); err != nil {
 		return 0, fmt.Errorf("s3: write %s: put: %w", blobID, err)
 	}
-	return counted.n, nil
+	return size, nil
 }
 
 // writeSpooled puts a source that cannot name its own length. The
@@ -418,17 +418,42 @@ func validKey(name string) bool {
 	return !strings.Contains(name, "/")
 }
 
-// countingReader counts the bytes a put streamed, which is the size
-// the store records on the row.
-type countingReader struct {
-	r io.Reader
-	n int64
+// window is the part of a source that one put sends. Its size is fixed when
+// the put starts. The SDK measures a body that seeks and sends the length it
+// finds, so a source that grows meanwhile would store more than Write reports.
+// A source that shrinks ends early, and the put then fails.
+type window struct {
+	src   io.ReadSeeker
+	start int64
+	size  int64
+	off   int64
 }
 
-func (c *countingReader) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	c.n += int64(n)
+func (w *window) Read(p []byte) (int, error) {
+	left := w.size - w.off
+	if left <= 0 {
+		return 0, io.EOF
+	}
+	n, err := w.src.Read(p[:min(int64(len(p)), left)])
+	w.off += int64(n)
 	return n, err
+}
+
+func (w *window) Seek(offset int64, whence int) (int64, error) {
+	switch whence {
+	case io.SeekCurrent:
+		offset += w.off
+	case io.SeekEnd:
+		offset += w.size
+	}
+	if offset < 0 {
+		return 0, errors.New("s3: seek before the start of the body")
+	}
+	if _, err := w.src.Seek(w.start+offset, io.SeekStart); err != nil {
+		return 0, err
+	}
+	w.off = offset
+	return offset, nil
 }
 
 // objectReader reads one object through ranged gets. Open learns the
