@@ -49,11 +49,13 @@ passed() {
 excluded_paths=("tools/check.sh" ".gitignore")
 
 # Pin the staticcheck version so every machine audits with the same tool build.
-staticcheck_version="v0.8.1"
+staticcheck_version="v0.8.2"
 
 # Pin the apidiff version the way staticcheck is pinned, so every machine
 # compares the API with one tool build. The tool never joins go.mod, because
 # the module's requirement set is frozen.
+# The tool changed its export format after this version, and a newer one cannot
+# read the records under api/. Move the pin only together with those records.
 apidiff_version="v0.0.0-20260908205506-85c1c2202aba"
 
 # The exported API is frozen as one pair of records per release, both under
