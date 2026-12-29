@@ -448,7 +448,10 @@ func (p *Provider) await(ctx context.Context, execution *sdk.Execution, out *rel
 	p.background.Go(func() {
 		code, err := execution.Wait(context.WithoutCancel(ctx))
 		results <- result{code, err}
-		<-settled             // the kill below reads the handle too
+		<-settled // the kill below reads the handle too
+		if errors.Is(err, sdk.ErrRuntimeClosed) {
+			<-p.closed // the output may flow until the runtime is gone
+		}
 		_ = execution.Close() // Close always returns nil
 	})
 	var r result

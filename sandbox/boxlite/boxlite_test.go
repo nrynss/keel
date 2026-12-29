@@ -133,9 +133,10 @@ func flood(p *boxlite.Provider) int {
 			for range 8 {
 				id, err := p.Create(context.Background(), sandbox.CreateSpec{})
 				if err == nil {
-					req := sh("yes & exit 0")
-					req.Timeout = 100 * time.Millisecond
-					for range 6 {
+					for i := range 12 {
+						// The first process has exited in one shape and still runs in the other.
+						req := sh([]string{"yes & exit 0", "yes & sleep 100"}[i%2])
+						req.Timeout = 100 * time.Millisecond
 						_, execErr := p.Exec(context.Background(), id, req, nil, nil)
 						if !errors.Is(execErr, context.DeadlineExceeded) && !errors.Is(execErr, boxlite.ErrOutputLost) {
 							err = errors.Join(err, fmt.Errorf("exec: got %v, want a timeout or lost output", execErr))
