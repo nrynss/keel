@@ -347,6 +347,7 @@ func (p *Provider) Put(ctx context.Context, id, path string, body io.Reader, exe
 //
 // Exec returns when the command has ended and every process that shares its output has too.
 // When ctx or req.Timeout ends first, Exec kills the command and returns the context error.
+// A process the command left in the background then runs on until the sandbox is removed.
 // No writer is called after Exec returns.
 //
 // Output is text. BoxLite replaces each sequence that is not valid UTF-8 with U+FFFD.
@@ -431,21 +432,25 @@ func (p *Provider) Exec(ctx context.Context, id string, req sandbox.ExecRequest,
 
 // await waits until the command has ended and its output is written.
 // It kills the command when ctx ends or its output fails first.
-// It hands the execution handle to a background release on every path.
 func (p *Provider) await(ctx context.Context, execution *sdk.Execution, out *relay) (int, error) {
 	type result struct {
 		code int
 		err  error
 	}
 	results := make(chan result, 1)
-	waiting := &waitContext{Context: ctx, reached: make(chan struct{})}
-	// Once the command has ended, Wait ignores ctx until its output ends too, and a
-	// child in the background can hold that open. Releasing the handle ends Wait.
-	go func() { // ends with Wait
-		code, err := execution.Wait(waiting)
-		waiting.once.Do(func() { close(waiting.reached) })
+	settled := make(chan struct{})
+	defer close(settled)
+	// The handle must outlive the output. BoxLite v0.18.0 can deliver a last chunk after an
+	// early release, and the SDK then panics on a goroutine where nobody can recover it.
+	// The kill below spares a child in the background, so its output can flow on until the
+	// sandbox is gone. This goroutine stays that long. It ends when the output does, or when
+	// Close frees the runtime.
+	p.background.Go(func() {
+		code, err := execution.Wait(context.WithoutCancel(ctx))
 		results <- result{code, err}
-	}()
+		<-settled             // the kill below reads the handle too
+		_ = execution.Close() // Close always returns nil
+	})
 	var r result
 	select {
 	case r = <-results:
@@ -460,33 +465,10 @@ func (p *Provider) await(ctx context.Context, execution *sdk.Execution, out *rel
 	if r.err != nil {
 		killCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), killTimeout)
 		defer cancel()
-		// The release below kills the command as well, but only after Exec has returned.
 		_ = execution.Kill(killCtx) // best effort, destroying the sandbox ends the command too
-	}
-	// The release can block for minutes after the virtual machine died, so no call
-	// waits for it. It must not begin while Wait still reads the handle.
-	p.background.Go(func() { // ends with the native release
-		<-waiting.reached
-		_ = execution.Close() // Close always returns nil
-	})
-	if r.err != nil {
 		return 0, r.err
 	}
 	return r.code, nil
-}
-
-// waitContext reports when Execution.Wait first asks for Done.
-// Wait has read the native handle for the last time by then.
-type waitContext struct {
-	context.Context
-	once    sync.Once
-	reached chan struct{}
-}
-
-// Done marks the wait as reached.
-func (c *waitContext) Done() <-chan struct{} {
-	c.once.Do(func() { close(c.reached) })
-	return c.Context.Done()
 }
 
 // removing reports whether a sandbox is gone or its removal began.
@@ -679,22 +661,27 @@ func (p *Provider) expireAfter(id string, ttl time.Duration) {
 		return
 	}
 	entry.expiry = time.AfterFunc(ttl, func() {
-		// No caller is left to tell of a failure. A start that still pulls its image can
-		// refuse the removal for long, so this tries until the sandbox or the provider is gone.
-		for {
-			ctx, cancel := context.WithTimeout(p.closing, removeTimeout)
-			err := p.destroy(ctx, id)
-			cancel()
-			if err == nil || errors.Is(err, sandbox.ErrNotFound) {
-				return
-			}
-			select {
-			case <-p.closing.Done():
-				return
-			case <-time.After(expiryRetry):
-			}
-		}
+		untilGone(p.closing, func(ctx context.Context) error { return p.destroy(ctx, id) })
 	})
+}
+
+// untilGone repeats remove until the sandbox is gone or ctx ends.
+// A start that still pulls its image can refuse a removal for longer than one attempt lasts.
+// No caller is left to tell of a failure.
+func untilGone(ctx context.Context, remove func(context.Context) error) {
+	for {
+		attempt, cancel := context.WithTimeout(ctx, removeTimeout)
+		err := remove(attempt)
+		cancel()
+		if err == nil || errors.Is(err, sandbox.ErrNotFound) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(expiryRetry):
+		}
+	}
 }
 
 // forget releases what the provider holds for a sandbox that is gone.

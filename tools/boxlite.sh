@@ -90,6 +90,8 @@ echo "ok"
 
 echo "== boxlite test =="
 KEEL_REQUIRE_KVM=1 go test -race -count=1 -timeout 5m ./... || fail "test" "tests failed under the race detector"
+# The race detector hides the crash this test guards against.
+KEEL_REQUIRE_KVM=1 go test -count=1 -timeout 2m -run '^TestFloodDoesNotCrashTheProcess$' . || fail "test" "the flood test failed in a plain build"
 echo "ok"
 
 echo "all boxlite checks passed"

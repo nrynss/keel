@@ -1,9 +1,13 @@
 package boxlite
 
 import (
+	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/nrynss/keel/sandbox"
 )
 
 // TestCloseWaitsForBackgroundWork frees the runtime only after the work a call left behind.
@@ -28,5 +32,31 @@ func TestCloseWaitsForBackgroundWork(t *testing.T) {
 	case <-finished:
 	default:
 		t.Error("Close returned before the background work ended")
+	}
+}
+
+func TestExpiryRetriesUntilTheSandboxIsGone(t *testing.T) {
+	for name, last := range map[string]error{"removed": nil, "absent": sandbox.ErrNotFound} {
+		attempts := 0
+		untilGone(t.Context(), func(context.Context) error {
+			attempts++
+			if attempts < 2 {
+				return errors.New("still starting")
+			}
+			return last
+		})
+		if attempts != 2 {
+			t.Errorf("%s: %d attempts, want 2", name, attempts)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	attempts := 0
+	untilGone(ctx, func(context.Context) error {
+		attempts++
+		cancel()
+		return errors.New("still starting")
+	})
+	if attempts != 1 {
+		t.Errorf("%d attempts after the provider closed, want 1", attempts)
 	}
 }

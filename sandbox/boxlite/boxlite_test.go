@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -36,7 +37,7 @@ var seed string
 
 func TestMain(m *testing.M) {
 	switch os.Getenv(childEnv) {
-	case "crash", "reports-off", "reports-on":
+	case "crash", "flood", "reports-off", "reports-on":
 		os.Exit(child(os.Getenv(childEnv)))
 	}
 	os.Exit(run(m))
@@ -108,6 +109,9 @@ func child(mode string) int {
 		return 1
 	}
 	defer p.Close()
+	if mode == "flood" {
+		return flood(p)
+	}
 	id, err := p.Create(context.Background(), sandbox.CreateSpec{})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -116,6 +120,39 @@ func child(mode string) int {
 	fmt.Println(id)
 	if mode == "crash" {
 		time.Sleep(time.Minute) // the parent kills this process long before
+	}
+	return 0
+}
+
+// flood ends commands by their timeout while a child of each still prints at full speed.
+func flood(p *boxlite.Provider) int {
+	var failed atomic.Bool
+	var boxes sync.WaitGroup
+	for range 4 {
+		boxes.Go(func() {
+			for range 8 {
+				id, err := p.Create(context.Background(), sandbox.CreateSpec{})
+				if err == nil {
+					req := sh("yes & exit 0")
+					req.Timeout = 100 * time.Millisecond
+					for range 6 {
+						_, execErr := p.Exec(context.Background(), id, req, nil, nil)
+						if !errors.Is(execErr, context.DeadlineExceeded) && !errors.Is(execErr, boxlite.ErrOutputLost) {
+							err = errors.Join(err, fmt.Errorf("exec: got %v, want a timeout or lost output", execErr))
+						}
+					}
+					err = errors.Join(err, p.Destroy(context.Background(), id))
+				}
+				if err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					failed.Store(true)
+				}
+			}
+		})
+	}
+	boxes.Wait()
+	if failed.Load() {
+		return 1
 	}
 	return 0
 }
@@ -856,6 +893,19 @@ func TestUsageReportsFollowConfig(t *testing.T) {
 				t.Errorf("report state exists: %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+// TestFloodDoesNotCrashTheProcess runs in a helper, because the failure it guards
+// against is a panic inside the SDK that ends the process.
+// The race detector slows the SDK so much that the panic hides, so tools/boxlite.sh
+// runs this test in a plain build as well.
+func TestFloodDoesNotCrashTheProcess(t *testing.T) {
+	t.Parallel()
+	live(t)
+	cmd, stderr := reexec(t, "flood", seededHome(t), t.TempDir())
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("%v\n%.2000s", err, stderr)
 	}
 }
 
