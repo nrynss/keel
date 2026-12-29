@@ -80,17 +80,31 @@ consumer_re='thutapi|ajilamu|reprise|dev-diary'
 # and numbered notes about invariants or rounds.
 plan_re='\bT[0-9]+(\.[0-9]+)?[a-z]?\b|\bP[0-9]+\b|plan\.md|project\.md|handoff\.md|§|invariant [0-9]+|round[0-9]+'
 
+# Every scratch file lives in this directory, so one trap removes them all.
+scratch=$(mktemp -d)
+api_tmp=
+trap 'rm -rf "$scratch" "$api_tmp"' EXIT
+
 # scan prints the tracked files whose content matches the pattern in $2.
-# It reads the index, because a commit carries the index and not the worktree.
-# git grep exits 1 for no match, and any higher status is a real failure.
+# A commit carries the index, so the scan reads the blobs there. No worktree
+# edit, git attribute or sparse checkout changes what it sees.
+# git grep lists the candidates, and grep then drops the binary ones by content.
+# Both exit 1 for no match, and any higher status is a real failure.
 scan() {
-    local label=$1 pattern=$2 status=0 path
+    local label=$1 pattern=$2 path status=0
+    local list="$scratch/candidates"
     local -a exempt=()
     for path in "${excluded_paths[@]}"; do
         exempt+=(":(exclude,top,literal)${path}")
     done
-    git grep --cached -l -i -E -I -e "$pattern" -- . "${exempt[@]}" || status=$?
+    git grep --cached -z -l -i -E -a -e "$pattern" -- . "${exempt[@]}" > "$list" || status=$?
     [ "$status" -le 1 ] || fail "$label" "git grep failed"
+    while IFS= read -r -d '' path; do
+        status=0
+        git cat-file blob ":0:$path" | grep -i -E -I -e "$pattern" > /dev/null || status=$?
+        [ "$status" -le 1 ] || fail "$label" "grep failed"
+        [ "$status" = 1 ] || printf '%s\n' "$path"
+    done < "$list"
 }
 
 # Check 1: every Go file the commit carries stays gofmt clean at the index
@@ -101,12 +115,10 @@ scan() {
 # worktree happens to hold.
 header "1/14 gofmt"
 gofmt="$(go env GOROOT)/bin/gofmt"
-gofmt_tmp=$(mktemp -d)
-api_tmp=
-trap 'rm -rf "$gofmt_tmp" "$api_tmp"' EXIT
-git ls-files -z -- '*.go' | git checkout-index -z --prefix="$gofmt_tmp/" --stdin
+mkdir "$scratch/gofmt"
+git ls-files -z -- '*.go' | git checkout-index -z --prefix="$scratch/gofmt/" --stdin
 if ! unformatted=$(
-    cd "$gofmt_tmp"
+    cd "$scratch/gofmt"
     find . -type f -print0 | xargs -0 -r "$gofmt" -l | sed 's|^\./||'
 ); then
     fail "1/14 gofmt" "gofmt could not read the indexed copies"
@@ -162,7 +174,7 @@ else
     echo "no packages yet, skipping"
 fi
 
-# Both content scans pass -I to git grep so they judge file content and not file names.
+# Both content scans pass -I to grep so they judge file content and not file names.
 # Grep treats a file holding a NUL byte as binary and as if it held no matches.
 # The binary fixtures carry every short byte sequence by chance, and chance is not a citation.
 # A text file named *.bin holds real words, and grep still scans it.
