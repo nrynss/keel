@@ -277,11 +277,10 @@ func (db *DB) Writer() *sql.DB { return db.writer }
 
 // BeginWrite opens a transaction on the write pool. Writer transactions begin
 // IMMEDIATE, so a write lock another handle on the file holds is waited out
-// inside BEGIN, under the busy timeout. SQLite reports SQLITE_BUSY from that
-// wait even when ctx ended it, so BeginWrite joins ctx's error into the
-// returned one and errors.Is still tells a cancelled or timed out write from
-// a contended one. Prefer it to Writer().BeginTx, which returns the driver's
-// error alone.
+// inside BEGIN, under the busy timeout. When ctx ends that wait, the returned
+// error matches ctx's error whatever the driver reports. errors.Is therefore
+// tells a cancelled or timed out write from a contended one. Prefer it to
+// Writer().BeginTx, whose error is the driver's choice.
 func (db *DB) BeginWrite(ctx context.Context) (*sql.Tx, error) {
 	tx, err := db.writer.BeginTx(ctx, nil)
 	if err != nil {
