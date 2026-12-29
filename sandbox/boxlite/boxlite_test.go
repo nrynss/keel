@@ -489,11 +489,13 @@ func TestRemovalUnderACommandIsNoExit(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			id := box(t, p)
-			started := make(chan struct{})
+			started, removed := make(chan struct{}), make(chan error, 1)
+			var removing atomic.Bool
 			go func() {
 				<-started
-				time.Sleep(200 * time.Millisecond)      // lets the first process exit
-				_ = p.Destroy(context.Background(), id) // the inspection below reports a failure
+				time.Sleep(200 * time.Millisecond) // lets the first process exit
+				removing.Store(true)
+				removed <- p.Destroy(context.Background(), id)
 			}()
 			var once sync.Once
 			req := sh(script)
@@ -502,8 +504,15 @@ func TestRemovalUnderACommandIsNoExit(t *testing.T) {
 				once.Do(func() { close(started) })
 				return len(b), nil
 			}), nil)
+			if !removing.Load() {
+				t.Errorf("exec ended before the removal began: %d, %v", code, err)
+			}
+			once.Do(func() { close(started) }) // a command that never printed left the removal waiting
 			if err == nil || errors.Is(err, context.DeadlineExceeded) || code != 0 {
 				t.Errorf("got %d, %v, want 0 and an error about the removal", code, err)
+			}
+			if err := <-removed; err != nil {
+				t.Errorf("destroy: %v", err)
 			}
 		})
 	}
@@ -733,6 +742,36 @@ func cutStart(t *testing.T, p *boxlite.Provider, spec sandbox.CreateSpec) string
 	}
 }
 
+// TestCancelledCreateAllocatesNothing watches the database, because Create answers at once
+// either way and an allocation would go on behind it.
+func TestCancelledCreateAllocatesNothing(t *testing.T) {
+	t.Parallel()
+	live(t)
+	home := seededHome(t)
+	p, err := boxlite.New(boxlite.Config{HomeDir: home, Image: testImage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	size := func() int64 {
+		info, err := os.Stat(filepath.Join(home, "db", "boxlite.db-wal"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Size()
+	}
+	before := size()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := p.Create(ctx, sandbox.CreateSpec{}); !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v, want context.Canceled", err)
+	}
+	time.Sleep(500 * time.Millisecond) // an allocation writes its record within a few milliseconds
+	if after := size(); after != before {
+		t.Errorf("a cancelled Create wrote %d bytes to the database", after-before)
+	}
+}
+
 func TestCancelledStartIsStillDestroyed(t *testing.T) {
 	t.Parallel()
 	p := live(t)
@@ -866,7 +905,14 @@ func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
 // The report address is a closed local port, so no helper reaches the vendor.
 func reexec(t *testing.T, mode, home, user string) (*exec.Cmd, *bytes.Buffer) {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], home)
+	// The helper must end before the test binary does, or its machines would outlive both.
+	ctx, cancel := context.WithCancel(context.Background())
+	if deadline, ok := t.Deadline(); ok {
+		ctx, cancel = context.WithDeadline(context.Background(), deadline.Add(-15*time.Second))
+	}
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, os.Args[0], home)
+	cmd.WaitDelay = 5 * time.Second // a machine may hold the error output for a moment longer
 	for _, kv := range os.Environ() {
 		if !strings.HasPrefix(kv, "BOXLITE_") && !strings.HasPrefix(kv, "XDG_") && !strings.HasPrefix(kv, "DO_NOT_TRACK=") && !strings.HasPrefix(kv, "HOME=") {
 			cmd.Env = append(cmd.Env, kv)

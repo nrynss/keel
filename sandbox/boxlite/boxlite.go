@@ -123,8 +123,9 @@ type instance struct {
 	// expiry removes the sandbox at the end of its lifetime. Nil means no limit.
 	expiry *time.Timer
 
-	// removing records that a removal began, which also ends the commands inside.
-	removing bool
+	// removing counts the removals that began and were not refused.
+	// A removal also ends the commands inside.
+	removing int
 }
 
 // Compile-time check that Provider satisfies the sandbox contract.
@@ -249,6 +250,9 @@ func (p *Provider) Create(ctx context.Context, spec sandbox.CreateSpec) (string,
 
 // allocate creates one sandbox without starting it.
 func (p *Provider) allocate(ctx context.Context) (*sdk.Box, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	type result struct {
 		box *sdk.Box
 		err error
@@ -479,7 +483,7 @@ func (p *Provider) removing(id string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	entry, ok := p.live[id]
-	return !ok || entry.removing
+	return !ok || entry.removing > 0
 }
 
 // Get returns the bytes of the regular file at path, relative to the working directory.
@@ -574,17 +578,33 @@ func (p *Provider) remove(ctx context.Context, id string) error {
 	p.mu.Lock()
 	entry, ok := p.live[id]
 	if ok {
-		entry.removing = true
+		entry.removing++
 	}
 	p.mu.Unlock()
 	if !ok {
 		return sandbox.ErrNotFound
 	}
 	err := p.forceRemove(ctx, id)
+	p.settle(id, err)
+	return err
+}
+
+// settle records how one removal of a sandbox ended.
+// A refused removal changed nothing, so it no longer counts. Any other failure may still
+// remove the sandbox, because the SDK leaves the removal running when ctx ends.
+func (p *Provider) settle(id string, err error) {
 	if err == nil || sdk.IsNotFound(err) {
 		p.forget(id)
+		return
 	}
-	return err
+	if !sdk.IsInvalidState(err) {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if entry, ok := p.live[id]; ok {
+		entry.removing--
+	}
 }
 
 // forceRemove removes a sandbox, and tries again while it still starts.

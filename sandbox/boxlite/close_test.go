@@ -3,9 +3,12 @@ package boxlite
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
+
+	sdk "github.com/boxlite-ai/boxlite/sdks/go"
 
 	"github.com/nrynss/keel/sandbox"
 )
@@ -58,5 +61,24 @@ func TestExpiryRetriesUntilTheSandboxIsGone(t *testing.T) {
 	})
 	if attempts != 1 {
 		t.Errorf("%d attempts after the provider closed, want 1", attempts)
+	}
+}
+
+func TestOnlyARefusedRemovalStopsCounting(t *testing.T) {
+	refused := fmt.Errorf("%w: %w", context.DeadlineExceeded, &sdk.Error{Code: sdk.ErrInvalidState})
+	for name, tc := range map[string]struct {
+		active int
+		err    error
+		want   bool
+	}{
+		"refused":                {1, refused, false},
+		"refused beside another": {2, refused, true},
+		"cut short":              {1, context.DeadlineExceeded, true},
+	} {
+		p := &Provider{live: map[string]*instance{"id": {removing: tc.active}}}
+		p.settle("id", tc.err)
+		if got := p.removing("id"); got != tc.want {
+			t.Errorf("%s: removing is %v, want %v", name, got, tc.want)
+		}
 	}
 }
