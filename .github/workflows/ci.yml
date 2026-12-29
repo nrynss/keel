@@ -1,18 +1,39 @@
 # Continuous integration for Keel.
-# The job runs the same gates as tools/check.sh so CI and the workstation agree.
+# The git hooks under .githooks run every check on the workstation. CI repeats
+# only the checks that compile nothing, and runs all of them for a release.
 name: ci
 
-# CI runs for a release, not while a phase of work is open. The release
-# restores the push and pull_request triggers and owns the first run.
 on:
-  push:
-    branches:
-      - main
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
-  check:
+  quick:
+    if: github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release-')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      # gofmt comes from the Go version in go.mod, so it matches the workstation.
+      - name: Install Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Run the quick checks
+        run: tools/check.sh --quick
+
+  release:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-')
     runs-on: ubuntu-latest
     steps:
       - name: Check out the repository
@@ -36,7 +57,7 @@ jobs:
       # Tests that shell out to ffmpeg read KEEL_REQUIRE_FFMPEG.
       # An unset variable makes those tests skip when a binary is missing.
       # CI sets the variable here so a missing binary fails the run instead.
-      # The gate also diffs the exported API against the frozen records under
-      # api/, so a signature change fails this run and prints the difference.
+      # tools/freeze.sh judges the records a release adds under api/, while they
+      # are staged. The gate has nothing left to compare once they are committed.
       - name: Run every quality gate
         run: KEEL_REQUIRE_FFMPEG=1 tools/check.sh

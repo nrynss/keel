@@ -2,6 +2,10 @@
 # Keel quality gate.
 # One script runs every check so the workstation and CI never drift apart.
 # It exits 1 and names the first failed check.
+#
+# tools/check.sh runs all fourteen checks. The pre-push hook and a release use it.
+# tools/check.sh --quick runs only the checks that compile nothing: gofmt and
+# the two content scans. The pre-commit hook and ordinary pull requests use it.
 
 set -euo pipefail
 
@@ -17,6 +21,18 @@ fail() {
     echo "FAIL $1: $2" >&2
     exit 1
 }
+
+quick=0
+case "${1:-}" in
+    "") ;;
+    --quick) quick=1 ;;
+    *) fail setup "unknown argument $1, the only one is --quick" ;;
+esac
+
+# Use the Go version go.mod names, as CI does. A newer local toolchain writes
+# export data the pinned staticcheck cannot read.
+GOTOOLCHAIN="go$(awk '$1 == "go" { print $2; exit }' go.mod)"
+export GOTOOLCHAIN
 
 header() {
     echo "== check $1 =="
@@ -62,22 +78,32 @@ consumer_re='thutapi|ajilamu|reprise|dev-diary'
 # and numbered notes about invariants or rounds.
 plan_re='\bT[0-9]+(\.[0-9]+)?[a-z]?\b|\bP[0-9]+\b|plan\.md|project\.md|handoff\.md|§|invariant [0-9]+|round[0-9]+'
 
-# Tracked files feed the two content scans below.
-mapfile -d '' -t tracked_files < <(git ls-files -z)
-scanned_files=()
-for path in "${tracked_files[@]}"; do
-    keep=1
-    for excluded in "${excluded_paths[@]}"; do
-        if [ "$path" = "$excluded" ]; then
-            keep=0
-            break
-        fi
+# Every scratch file lives in this directory, so one trap removes them all.
+scratch=$(mktemp -d)
+api_tmp=
+trap 'rm -rf "$scratch" "$api_tmp"' EXIT
+
+# scan prints the tracked files whose content matches the pattern in $2.
+# A commit carries the index, so the scan reads the blobs there. No worktree
+# edit, git attribute or sparse checkout changes what it sees.
+# git grep lists the candidates, and grep then drops the binary ones by content.
+# Both exit 1 for no match, and any higher status is a real failure.
+scan() {
+    local label=$1 pattern=$2 path status=0
+    local list="$scratch/candidates"
+    local -a exempt=()
+    for path in "${excluded_paths[@]}"; do
+        exempt+=(":(exclude,top,literal)${path}")
     done
-    # A tracked file missing from the worktree has no content to scan.
-    if [ "$keep" = 1 ] && [ -f "$path" ]; then
-        scanned_files+=("$path")
-    fi
-done
+    git grep --cached -z -l -i -E -a -e "$pattern" -- . "${exempt[@]}" > "$list" || status=$?
+    [ "$status" -le 1 ] || fail "$label" "git grep failed"
+    while IFS= read -r -d '' path; do
+        status=0
+        git cat-file blob ":0:$path" | grep -i -E -I -e "$pattern" > /dev/null || status=$?
+        [ "$status" -le 1 ] || fail "$label" "grep failed"
+        [ "$status" = 1 ] || printf '%s\n' "$path"
+    done < "$list"
+}
 
 # Check 1: every Go file the commit carries stays gofmt clean at the index
 # bytes. A commit carries the index, not the working tree, so the check
@@ -86,13 +112,12 @@ done
 # else: not the worktree copies, and not the gitignored probe files the
 # worktree happens to hold.
 header "1/14 gofmt"
-gofmt_tmp=$(mktemp -d)
-api_tmp=
-trap 'rm -rf "$gofmt_tmp" "$api_tmp"' EXIT
-git ls-files -z -- '*.go' | git checkout-index -z --prefix="$gofmt_tmp/" --stdin
+gofmt="$(go env GOROOT)/bin/gofmt"
+mkdir "$scratch/gofmt"
+git ls-files -z -- '*.go' | git checkout-index -z --prefix="$scratch/gofmt/" --stdin
 if ! unformatted=$(
-    cd "$gofmt_tmp"
-    find . -type f -print0 | xargs -0 -r gofmt -l | sed 's|^\./||'
+    cd "$scratch/gofmt"
+    find . -type f -print0 | xargs -0 -r "$gofmt" -l | sed 's|^\./||'
 ); then
     fail "1/14 gofmt" "gofmt could not read the indexed copies"
 fi
@@ -104,9 +129,15 @@ passed
 
 # A fresh module has no packages yet, and the compiled checks below need one.
 # go list may fail or warn on an empty module, so capture its output without failing.
-packages=$(go list ./... 2>/dev/null || true)
+packages=
+if [ "$quick" = 0 ]; then
+    packages=$(go list ./... 2>/dev/null || true)
+fi
 
-if [ -n "$packages" ]; then
+if [ "$quick" = 1 ]; then
+    echo "== checks 2 to 5 (go vet, staticcheck, build, test) =="
+    echo "quick run, skipping"
+elif [ -n "$packages" ]; then
     # Check 2: the Go vet suite passes.
     header "2/14 go vet"
     go vet ./... || fail "2/14 go vet" "go vet found problems"
@@ -147,25 +178,26 @@ fi
 # A text file named *.bin holds real words, and grep still scans it.
 # Check 6: no consumer name in a tracked file.
 header "6/14 consumer names"
-if [ "${#scanned_files[@]}" -gt 0 ]; then
-    hits=$(grep -l -i -E -I -e "$consumer_re" -- "${scanned_files[@]}" || true)
-    if [ -n "$hits" ]; then
-        printf '%s\n' "$hits"
-        fail "6/14 consumer names" "tracked files above name a consumer"
-    fi
+hits=$(scan "6/14 consumer names" "$consumer_re") || exit 1
+if [ -n "$hits" ]; then
+    printf '%s\n' "$hits"
+    fail "6/14 consumer names" "tracked files above name a consumer"
 fi
 passed
 
 # Check 7: no planning reference in a tracked file.
 header "7/14 plan references"
-if [ "${#scanned_files[@]}" -gt 0 ]; then
-    hits=$(grep -l -i -E -I -e "$plan_re" -- "${scanned_files[@]}" || true)
-    if [ -n "$hits" ]; then
-        printf '%s\n' "$hits"
-        fail "7/14 plan references" "tracked files above cite planning"
-    fi
+hits=$(scan "7/14 plan references" "$plan_re") || exit 1
+if [ -n "$hits" ]; then
+    printf '%s\n' "$hits"
+    fail "7/14 plan references" "tracked files above cite planning"
 fi
 passed
+
+if [ "$quick" = 1 ]; then
+    echo "quick checks passed, run tools/check.sh for the rest"
+    exit 0
+fi
 
 # Third-party modules stay behind named package prefixes.
 # Each row is a module path and the import-path globs allowed to depend on it.
