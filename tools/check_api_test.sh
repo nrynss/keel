@@ -87,9 +87,31 @@ git commit --quiet -m 'Commit invalid release records'
 expect_api_failure committed \
     'staged transcript api/v0.12.0.txt does not match the regenerated record'
 
-# Preserve the staged check used during freezing. Moving only this fixture's
-# HEAD back keeps its deliberately invalid record in the index.
-git reset --soft HEAD^
+# A committed export must retain compatible additions too: without them the
+# next release would have an incomplete compatibility baseline. Preserve the
+# genuine transcript and replace only the export after freezing an addition.
+git reset --hard --quiet "$main_v011"
+cat >> fixture.go <<'GO'
+
+// Added is a compatible addition in the frozen release.
+func Added() {}
+GO
+git add fixture.go
+tools/freeze.sh v0.12.0 >"$fixture/additive-freeze.log"
+git add api
+git commit --quiet -m 'Freeze a release with an additive API change'
+git show "$main_v011:api/v0.11.0.export" >api/v0.12.0.export
+git add api/v0.12.0.export
+git commit --quiet -m 'Replace the additive export with the previous export'
+expect_api_failure stale-additive-export \
+    'staged api/v0.12.0.export does not match the build'
+
+# Preserve the staged check used during freezing. Reset to clean sources so
+# the mixed-view guard cannot obscure the staged-record mismatch.
+git reset --hard --quiet "$main_v011"
+printf 'garbage\n' >api/v0.12.0.txt
+printf 'garbage\n' >api/v0.12.0.export
+git add api
 expect_api_failure staged \
     'staged transcript api/v0.12.0.txt does not match the regenerated record'
 

@@ -65,6 +65,9 @@ jobs:
       - name: Run every quality gate
         run: KEEL_REQUIRE_FFMPEG=1 tools/check.sh
 
+      - name: Exercise committed and staged API record validation
+        run: tools/check_api_test.sh
+
   # The BoxLite provider is a nested module that needs cgo and a virtual machine.
   release-boxlite:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-')

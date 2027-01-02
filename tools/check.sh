@@ -483,7 +483,8 @@ else
     [ "$api_new_export" = "$api_new" ] \
         || api_pair_fail "the transcript and the export record name different versions, ${api_new} and ${api_new_export}"
 
-    # The version moves forward. Records at HEAD are the released history.
+    # The version moves forward. The previous records come from HEAD for
+    # staged additions and the merge base for committed additions.
     api_prev=""
     while IFS= read -r path; do
         case "$path" in
@@ -519,7 +520,7 @@ else
         || fail "14/14 api" "the staged ${api_export_added} could not be read from the index"
     api_module=$(cd "$api_build_dir" && go list -m) \
         || fail "14/14 api" "could not read the module being checked"
-    api_report=$(cd "$api_build_dir" && GOOS="$frozen_goos" GOARCH="$frozen_goarch" "$api_tmp/bin/apidiff" -incompatible -m "$api_tmp/staged.export" "$api_module") \
+    api_report=$(cd "$api_build_dir" && GOOS="$frozen_goos" GOARCH="$frozen_goarch" "$api_tmp/bin/apidiff" -m "$api_tmp/staged.export" "$api_module") \
         || fail "14/14 api" "apidiff could not compare the staged ${api_export_added} against the build"
     if [ -n "$api_report" ]; then
         printf '%s\n' "$api_report"
