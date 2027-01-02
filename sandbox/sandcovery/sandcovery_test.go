@@ -604,14 +604,15 @@ func TestCreateCodeClassification(t *testing.T) {
 		name   string
 		status int
 		code   string
+		want   error
 	}{
-		{"internal at atypical status", 400, "internal"},
-		{"unavailable at atypical status", 400, "unavailable"},
-		{"timeout", http.StatusRequestTimeout, "internal"},
-		{"unrecognized", 400, "deployment_tearing_down"},
-		{"gateway", http.StatusBadGateway, ""},
-		{"provider", 500, "provider_error"},
-		{"conflict without idempotency reason", 500, "conflict"},
+		{"internal at atypical status", 400, "internal", nil},
+		{"unavailable at atypical status", 400, "unavailable", sandcovery.ErrUnavailable},
+		{"timeout", http.StatusRequestTimeout, "internal", nil},
+		{"unrecognized", 400, "deployment_tearing_down", nil},
+		{"gateway", http.StatusBadGateway, "", sandcovery.ErrProvider},
+		{"provider at atypical status", 503, "provider_error", sandcovery.ErrProvider},
+		{"conflict without idempotency reason", 500, "conflict", sandcovery.ErrConflict},
 	}
 	for _, tt := range uncertain {
 		t.Run(tt.name, func(t *testing.T) {
@@ -622,6 +623,9 @@ func TestCreateCodeClassification(t *testing.T) {
 			_, err := p.Create(context.Background(), sandbox.CreateSpec{})
 			if !errors.Is(err, sandcovery.ErrOutcomeUnknown) {
 				t.Fatalf("error = %v, want unknown outcome", err)
+			}
+			if tt.want != nil && !errors.Is(err, tt.want) {
+				t.Fatalf("error = %v, want %v preserved beside unknown outcome", err, tt.want)
 			}
 		})
 	}
@@ -642,6 +646,29 @@ func TestCreateTransportAndContext(t *testing.T) {
 		}
 		if calls != 0 {
 			t.Fatalf("transport received %d calls, want none", calls)
+		}
+	})
+
+	t.Run("deadline reading an error body preserves its cause", func(t *testing.T) {
+		flushed := make(chan struct{})
+		srv, _ := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":"unavailable"`)
+			w.(http.Flusher).Flush()
+			close(flushed)
+			<-r.Context().Done()
+		})
+		p := providerFor(t, srv)
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-flushed
+			cancel()
+		}()
+		id, err := p.Create(ctx, sandbox.CreateSpec{IdempotencyKey: "deferred-error-body"})
+		if id != "" || !errors.Is(err, context.Canceled) ||
+			!errors.Is(err, sandcovery.ErrOutcomeUnknown) {
+			t.Fatalf("Create = %q, %v, want unknown outcome preserving context.Canceled", id, err)
 		}
 	})
 

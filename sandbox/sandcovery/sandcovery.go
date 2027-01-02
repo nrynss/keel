@@ -310,7 +310,7 @@ func (p *Provider) Create(ctx context.Context, spec sandbox.CreateSpec) (string,
 	}
 	defer resp.Body.Close() // best effort, the answer is fully handled either way
 	if !isSuccess(resp.StatusCode) {
-		return "", p.createStatusError(resp)
+		return "", p.createStatusError(ctx, resp)
 	}
 	var out sandboxResponse
 	if err := readJSONBody(resp.Body, &out); err != nil {
@@ -692,15 +692,26 @@ func (p *Provider) newRequest(ctx context.Context, method, rawURL string, body i
 
 // statusError reads one bounded error answer and maps it to its sentinel.
 func (p *Provider) statusError(op string, resp *http.Response) error {
-	return p.apiStatusError(op, resp.StatusCode, readAPIErrorBody(resp.Body))
+	body, _ := readAPIErrorBody(resp.Body)
+	return p.apiStatusError(op, resp.StatusCode, body)
 }
 
 // createStatusError uses a recognizable API code ahead of its status. Capacity
 // and configuration errors mean no allocation; internal, unavailable, and
 // unrecognized errors have no outcome evidence. Service wording or an unusual
 // response status must not turn a terminal answer into an uncertain one.
-func (p *Provider) createStatusError(resp *http.Response) error {
-	status, body := resp.StatusCode, readAPIErrorBody(resp.Body)
+func (p *Provider) createStatusError(ctx context.Context, resp *http.Response) error {
+	status := resp.StatusCode
+	body, readErr := readAPIErrorBody(resp.Body)
+	if readErr != nil {
+		// A truncated error body is never a sufficiently reliable terminal
+		// answer: it may have hidden the code that described the create.
+		cause := readErr
+		if cerr := contextError(ctx, readErr); cerr != nil {
+			cause = cerr
+		}
+		return fmt.Errorf("%w: %w", p.createUnknownStatusError(status, body), cause)
+	}
 	code := body.Error
 	// Recognize the specific key conflict by either the structured reason or
 	// the documented legacy message. Other conflicts need not name this key.
@@ -743,7 +754,10 @@ func (p *Provider) createFinalStatusError(status int, body apiErrorBody) error {
 // createUnknownStatusError preserves the status sentinel inside the
 // ErrOutcomeUnknown a create lacking reliable allocation evidence returns.
 func (p *Provider) createUnknownStatusError(status int, body apiErrorBody) error {
-	sentinel := sentinelForStatus(status, body.Error)
+	sentinel := sentinelForCode(body.Error)
+	if sentinel == nil {
+		sentinel = sentinelForStatus(status, body.Error)
+	}
 	if sentinel == nil {
 		return fmt.Errorf("sandcovery: create: %w: %s", ErrOutcomeUnknown, p.apiErrorDetail(status, body))
 	}
@@ -751,15 +765,15 @@ func (p *Provider) createUnknownStatusError(status int, body apiErrorBody) error
 }
 
 // readAPIErrorBody decodes one bounded service error, tolerating bad JSON.
-func readAPIErrorBody(body io.Reader) apiErrorBody {
+func readAPIErrorBody(body io.Reader) (apiErrorBody, error) {
 	raw, readErr := io.ReadAll(io.LimitReader(body, maxErrorBytes))
 	var apiErr apiErrorBody
 	if readErr == nil && len(raw) > 0 {
 		if err := json.Unmarshal(raw, &apiErr); err != nil {
-			return apiErrorBody{}
+			return apiErrorBody{}, nil
 		}
 	}
-	return apiErr
+	return apiErr, readErr
 }
 
 // apiStatusError maps an already decoded service error without reading it.
