@@ -247,7 +247,10 @@ type lengthedReader interface {
 func (b *Backend) writeSeekable(ctx context.Context, blobID string, src lengthedReader) (int64, error) {
 	pos, err := src.Seek(0, io.SeekCurrent)
 	if err != nil {
-		return 0, fmt.Errorf("s3: write %s: length: %w", blobID, err)
+		// A pipe backed by an *os.File has Seek but cannot seek. The
+		// first probe reads no bytes, so it has the whole source left
+		// to spool. A failure of a later seek still reports that error.
+		return b.writeSpooled(ctx, blobID, src)
 	}
 	size, err := src.Seek(0, io.SeekEnd)
 	if err != nil {
