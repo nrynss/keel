@@ -672,6 +672,24 @@ func TestCreateTransportAndContext(t *testing.T) {
 		}
 	})
 
+	t.Run("truncated body at the read bound cannot be terminal", func(t *testing.T) {
+		const bodyLimit = 64 << 10
+		prefix := `{"error":"invalid_request"}`
+		srv, _ := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", bodyLimit+1))
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, prefix+strings.Repeat(" ", bodyLimit-len(prefix)))
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		})
+		p := providerFor(t, srv)
+		_, err := p.Create(context.Background(), sandbox.CreateSpec{})
+		if !errors.Is(err, sandcovery.ErrOutcomeUnknown) {
+			t.Fatalf("error = %v, want a truncated body to be unknown", err)
+		}
+	})
+
 	t.Run("transport failure wraps outcome unknown once", func(t *testing.T) {
 		transport := &failingTransport{}
 		provider := mustNew(t, sandcovery.Config{

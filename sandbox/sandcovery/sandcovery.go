@@ -766,7 +766,10 @@ func (p *Provider) createUnknownStatusError(status int, body apiErrorBody) error
 
 // readAPIErrorBody decodes one bounded service error, tolerating bad JSON.
 func readAPIErrorBody(body io.Reader) (apiErrorBody, error) {
-	raw, readErr := io.ReadAll(io.LimitReader(body, maxErrorBytes))
+	raw, readErr := io.ReadAll(io.LimitReader(body, maxErrorBytes+1))
+	if readErr == nil && len(raw) > maxErrorBytes {
+		return apiErrorBody{}, fmt.Errorf("error body exceeds %d bytes", maxErrorBytes)
+	}
 	var apiErr apiErrorBody
 	if readErr == nil && len(raw) > 0 {
 		if err := json.Unmarshal(raw, &apiErr); err != nil {
