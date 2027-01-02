@@ -57,6 +57,15 @@ done
 if [ "$needed" = 0 ]; then
     exit 0
 fi
+# The remote main discovered above can be ahead of a stale tracking ref. Make
+# its object available, then give check 14 that exact commit for history
+# selection rather than asking it to consult origin/main again.
+if [ -n "$main" ] && ! git cat-file -e "${main}^{commit}" 2>/dev/null; then
+    git fetch --quiet --no-tags --no-write-fetch-head "$url" "$main" </dev/null || {
+        echo "FAIL pre-push: cannot fetch remote main ${main} for the API base" >&2
+        exit 1
+    }
+fi
 if ! git diff --quiet HEAD --; then
     echo "FAIL pre-push: tracked files differ from the commit, commit or stash them first" >&2
     exit 1
@@ -71,7 +80,7 @@ root=$(git rev-parse --show-toplevel)
 # shellcheck disable=SC2046
 unset $(git rev-parse --local-env-vars)
 cd "$root"
-KEEL_REQUIRE_FFMPEG=1 tools/check.sh
+KEEL_API_MAIN="$main" KEEL_REQUIRE_FFMPEG=1 tools/check.sh
 # The nested BoxLite module has its own gate, which runs when the push changes it.
 if [ "$boxlite" = 1 ]; then
     tools/boxlite.sh
