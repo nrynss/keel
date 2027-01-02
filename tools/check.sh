@@ -390,17 +390,63 @@ api_version_lt() {
 # arrives already judged.
 header "14/14 api"
 api_tmp=$(mktemp -d)
+api_build_dir=$(pwd)
 
-api_rows=$({
+api_local_rows=$({
     git diff --name-status --no-renames HEAD -- api/
     git diff --cached --name-status --no-renames HEAD -- api/
 } | sort -u)
+# A committed pair is absent from the working-tree and index diffs above.
+# Compare against main independently; a staged/worktree change must not hide
+# what the branch already committed. An ordinary branch still needs no
+# regeneration or apidiff when it adds no records under api/.
+api_rows=$api_local_rows
+api_previous=HEAD
+api_main=${KEEL_API_MAIN:-}
+if [ -n "$api_main" ]; then
+    api_main=$(git rev-parse --verify --quiet "${api_main}^{commit}") \
+        || fail "14/14 api" "pre-push supplied a main commit whose object is unavailable"
+else
+    for ref in refs/remotes/origin/main refs/heads/main; do
+        if api_main=$(git rev-parse --verify --quiet "${ref}^{commit}"); then
+            break
+        fi
+    done
+fi
+[ -n "$api_main" ] || fail "14/14 api" "main is unavailable; cannot judge committed release records"
+api_base=$(git merge-base "$api_main" HEAD) \
+    || fail "14/14 api" "could not find the merge base with main for committed release records"
+api_committed_rows=$(git diff --name-status --no-renames "$api_base" HEAD -- api/)
+
 # An untracked file under api/ refuses too: a generated pair that was never
 # staged is a record no reviewer and no CI run will ever see.
 api_strays=$(git status --porcelain -- api/ | sed -n 's/^?? //p')
 if [ -n "$api_strays" ]; then
     printf '%s\n' "$api_strays"
     fail "14/14 api" "untracked files above sit under api/, stage the release pair or remove the strays"
+fi
+
+if [ -n "$api_committed_rows" ] && [ -n "$api_local_rows" ]; then
+    fail "14/14 api" "committed api/ changes cannot be combined with staged or worktree changes; put the release in one view"
+fi
+if [ -n "$api_committed_rows" ]; then
+    api_rows=$api_committed_rows
+    api_previous=$api_base
+    # A staged pair can use the checked-out source being frozen, but a committed
+    # pair must describe the tree committed beside it. Commits still in history
+    # may otherwise be approved using an edited source in the working tree.
+    if ! git diff --quiet HEAD -- . ':!api'; then
+        fail "14/14 api" "committed release records need clean tracked sources; commit or stash non-api changes"
+    fi
+    # Committed records describe the committed tree, including its package and
+    # module boundaries. Extract through an isolated index, not git archive:
+    # archive honors export-ignore attributes, which can hide tracked sources.
+    # An isolated index also cannot modify or honor flags in the user's index.
+    mkdir "$api_tmp/head"
+    api_index="$api_tmp/head.index"
+    GIT_INDEX_FILE="$api_index" git read-tree HEAD
+    GIT_INDEX_FILE="$api_index" git checkout-index --all --prefix="$api_tmp/head/"
+    api_build_dir="$api_tmp/head"
 fi
 
 # Any row that is not an addition moved a released record. History does not
@@ -449,12 +495,15 @@ else
                 fi
                 ;;
         esac
-    done < <(git ls-tree HEAD --name-only -- api/)
+    done < <(git ls-tree "$api_previous" --name-only -- api/)
     if [ -n "$api_prev" ] && ! api_version_lt "$api_prev" "$api_new"; then
         api_pair_fail "the new record ${api_new} is not strictly newer than ${api_prev}, a release moves forward"
     fi
 
-    regenerate_api_doc "$api_tmp/regen.txt"
+    (
+        cd "$api_build_dir"
+        regenerate_api_doc "$api_tmp/regen.txt"
+    )
     git show ":${api_doc_added}" > "$api_tmp/staged.txt" \
         || fail "14/14 api" "the staged ${api_doc_added} could not be read from the index"
     diff -u "$api_tmp/staged.txt" "$api_tmp/regen.txt" \
@@ -468,7 +517,9 @@ else
         || fail "14/14 api" "apidiff could not be installed at ${apidiff_version}"
     git show ":${api_export_added}" > "$api_tmp/staged.export" \
         || fail "14/14 api" "the staged ${api_export_added} could not be read from the index"
-    api_report=$(GOOS="$frozen_goos" GOARCH="$frozen_goarch" "$api_tmp/bin/apidiff" -incompatible -m "$api_tmp/staged.export" "$(go list -m)") \
+    api_module=$(cd "$api_build_dir" && go list -m) \
+        || fail "14/14 api" "could not read the module being checked"
+    api_report=$(cd "$api_build_dir" && GOOS="$frozen_goos" GOARCH="$frozen_goarch" "$api_tmp/bin/apidiff" -incompatible -m "$api_tmp/staged.export" "$api_module") \
         || fail "14/14 api" "apidiff could not compare the staged ${api_export_added} against the build"
     if [ -n "$api_report" ]; then
         printf '%s\n' "$api_report"
@@ -483,12 +534,12 @@ else
     # previous record and absent from the new one joins the breaks report and
     # faces the same policy as any other incompatible change.
     if [ -n "$api_prev" ]; then
-        git show "HEAD:api/${api_prev}.txt" | sed -n 's/^########## //p' | sort -u > "$api_tmp/prev-headers.txt"
+        git show "$api_previous:api/${api_prev}.txt" | sed -n 's/^########## //p' | sort -u > "$api_tmp/prev-headers.txt"
         sed -n 's/^########## //p' "$api_tmp/regen.txt" | sort -u > "$api_tmp/new-headers.txt"
         api_removed=$(comm -23 "$api_tmp/prev-headers.txt" "$api_tmp/new-headers.txt")
-        git show "HEAD:api/${api_prev}.export" > "$api_tmp/previous.export" \
-            || fail "14/14 api" "the previous record api/${api_prev}.export is missing from HEAD"
-        api_breaks=$(GOOS="$frozen_goos" GOARCH="$frozen_goarch" "$api_tmp/bin/apidiff" -incompatible -m "$api_tmp/previous.export" "$(go list -m)") \
+        git show "$api_previous:api/${api_prev}.export" > "$api_tmp/previous.export" \
+            || fail "14/14 api" "the previous record api/${api_prev}.export is missing from ${api_previous}"
+        api_breaks=$(cd "$api_build_dir" && GOOS="$frozen_goos" GOARCH="$frozen_goarch" "$api_tmp/bin/apidiff" -incompatible -m "$api_tmp/previous.export" "$api_module") \
             || fail "14/14 api" "apidiff could not compare ${api_prev} against the build"
         if [ -n "$api_removed" ]; then
             printf '%s\n' "$api_removed"

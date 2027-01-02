@@ -38,6 +38,9 @@ jobs:
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
+        with:
+          # The API check judges committed release pairs against the merge base.
+          fetch-depth: 0
 
       # Go version comes from go.mod so CI matches the local toolchain.
       - name: Install Go
@@ -57,8 +60,8 @@ jobs:
       # Tests that shell out to ffmpeg read KEEL_REQUIRE_FFMPEG.
       # An unset variable makes those tests skip when a binary is missing.
       # CI sets the variable here so a missing binary fails the run instead.
-      # tools/freeze.sh judges the records a release adds under api/, while they
-      # are staged. The gate has nothing left to compare once they are committed.
+      # Full history lets the gate judge committed release records against
+      # their merge base with main, not just a pair staged by tools/freeze.sh.
       - name: Run every quality gate
         run: KEEL_REQUIRE_FFMPEG=1 tools/check.sh
 
