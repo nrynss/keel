@@ -178,6 +178,39 @@ func TestAnUnseekableSourcePersistsWithALength(t *testing.T) {
 	}
 }
 
+// TestAPipeSourcePersistsWithALength writes an *os.File that has Seek but
+// cannot seek. The first length probe therefore must fall back to spooling,
+// just as a source without a Seek method does.
+func TestAPipeSourcePersistsWithALength(t *testing.T) {
+	fake, endpoint, client := newFakeS3(t, func() time.Time { return base })
+	b := openBackend(t, endpoint, client)
+	data := deterministic(4096)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	writerErr := make(chan error, 1)
+	go func() {
+		_, err := w.Write(data)
+		writerErr <- errors.Join(err, w.Close())
+	}()
+
+	n, err := b.Write(t.Context(), "blob", r)
+	if err != nil {
+		t.Fatalf("write from a pipe: %v", err)
+	}
+	if err := <-writerErr; err != nil {
+		t.Fatalf("write the pipe's source: %v", err)
+	}
+	if n != int64(len(data)) {
+		t.Fatalf("Write reported %d bytes, want %d", n, len(data))
+	}
+	if got := fake.bodyOf("blob"); !bytes.Equal(got, data) {
+		t.Fatalf("the service holds %d bytes, want the %d written", len(got), len(data))
+	}
+}
+
 // TestASeekableSourceWritesOverPlainHTTP writes a file from part way through
 // to an endpoint without TLS. The SDK then hashes the body before it sends it,
 // so it has to seek back. The caller's file must stay open.
