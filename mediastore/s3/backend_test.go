@@ -192,11 +192,8 @@ func TestAPipeSourcePersistsWithALength(t *testing.T) {
 	defer r.Close()
 	writerErr := make(chan error, 1)
 	go func() {
-		if _, err := w.Write(data); err != nil {
-			writerErr <- err
-			return
-		}
-		writerErr <- w.Close()
+		_, err := w.Write(data)
+		writerErr <- errors.Join(err, w.Close())
 	}()
 
 	n, err := b.Write(t.Context(), "blob", r)
