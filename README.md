@@ -492,6 +492,12 @@ The sandbox id reaches `OnID` the moment the provider allocates it. Persist it t
 
 `sandbox/sandcovery` implements that provider over the Sandcovery REST API. It POSIX single-quotes each argv element into one shell command string. It never repeats a create or exec request inside the provider, so a lost reply stays unknown until the caller reconciles it.
 
+For a direct Sandcovery `Create`, generate and persist `CreateSpec.IdempotencyKey` before making the call. Also preserve the unchanged spec, API key, and slug that scope the original outcome, and serialize calls using one key. Sandcovery idempotency keys allow printable non-whitespace ASCII; the provider rejects other characters rather than trimming them. An empty key preserves the default: a fresh key per call.
+
+After `ErrOutcomeUnknown`, including a transport loss or a cancelled or expired context, a caller may retry with the same key, spec, and configuration. It never overlaps another attempt under that key: an id recovered while the original request is in flight belongs to that same original execution. A repeat returns the original stored sandbox id or stored error, even when the sandbox is destroyed or failed. If nothing was allocated or charged, the service may attempt the original creation again instead. Inspect a recovered id before use, and use a new key only for a genuinely new attempt.
+
+Reusing the key with a different body reports `sandcovery.ErrConflict`; another conflict, such as a missing provider credential, can report the same sentinel with the service's reason in its message. A recognized API error stays distinguishable from an uncertain outcome even when it arrives with an unusual status. A generic 5xx response without a recognized code, a 408, or a create whose context wraps cancellation or a deadline joins `ErrOutcomeUnknown`. Retrying remains the caller's decision.
+
 ### Run the workload in a local micro VM
 
 `sandbox/boxlite` implements the same provider over the embedded [BoxLite](https://github.com/boxlite-ai/boxlite) runtime. Each run gets its own virtual machine on this host. It needs no account, no daemon and no root.
