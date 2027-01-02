@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -303,7 +304,12 @@ func TestCreateSuccessAndTTL(t *testing.T) {
 		{name: "idempotency key with newline refuses", idempotencyKey: "run-123\nInjected: yes"},
 		{name: "idempotency key with NUL refuses", idempotencyKey: "run-123\x00"},
 		{name: "idempotency key with surrounding spaces refuses", idempotencyKey: " run-123 "},
+		{name: "idempotency key with an internal space refuses", idempotencyKey: "run 123"},
 		{name: "whitespace-only idempotency key refuses", idempotencyKey: "   "},
+		{name: "idempotency key with zero-width space refuses", idempotencyKey: "run-123\u200b"},
+		{name: "idempotency key with nonbreaking space refuses", idempotencyKey: "run-123\u00a0"},
+		{name: "idempotency key with BOM refuses", idempotencyKey: "\ufeffrun-123"},
+		{name: "idempotency key outside ASCII refuses", idempotencyKey: "run-\u4e2d"},
 	}
 	for _, tc := range refusals {
 		t.Run(tc.name, func(t *testing.T) {
@@ -331,6 +337,8 @@ func TestCreateSuccessAndTTL(t *testing.T) {
 type idempotentCreateService struct {
 	mu             sync.Mutex
 	loseFirstReply bool
+	firstAllocated chan struct{}
+	holdFirstReply <-chan struct{}
 	records        map[string]fakeCreateRecord
 	calls          []recordedRequest
 	allocations    int
@@ -373,6 +381,10 @@ func (s *idempotentCreateService) ServeHTTP(w http.ResponseWriter, r *http.Reque
 	if s.loseFirstReply && call == 1 {
 		writeAPIError(w, http.StatusServiceUnavailable, "unavailable", "reply lost")
 		return
+	}
+	if call == 1 && s.holdFirstReply != nil {
+		close(s.firstAllocated)
+		<-s.holdFirstReply
 	}
 	status := http.StatusCreated
 	sandboxStatus := "creating"
@@ -457,17 +469,22 @@ func TestCreateErrors(t *testing.T) {
 		code    string
 		message string
 		want    error
+		unknown bool
 	}{
-		{name: "503 wraps outcome unknown and unavailable", status: 503, code: "unavailable", message: "cut off", want: sandcovery.ErrOutcomeUnknown},
-		{name: "500 internal wraps outcome unknown", status: 500, code: "internal", message: "lost internally", want: sandcovery.ErrOutcomeUnknown},
+		{name: "503 wraps outcome unknown and unavailable", status: 503, code: "unavailable", message: "cut off", want: sandcovery.ErrOutcomeUnknown, unknown: true},
+		{name: "500 internal wraps outcome unknown", status: 500, code: "internal", message: "lost internally", want: sandcovery.ErrOutcomeUnknown, unknown: true},
+		{name: "500 validation stays final", status: 500, code: "invalid_request", message: "bad body", want: sandbox.ErrInvalid},
+		{name: "503 validation stays final", status: 503, code: "invalid_request", message: "bad body", want: sandbox.ErrInvalid},
+		{name: "408 is outcome unknown", status: 408, code: "request_timeout", message: "lost behind proxy", want: sandcovery.ErrOutcomeUnknown, unknown: true},
+		{name: "generic 5xx is outcome unknown", status: 522, code: "status_522", message: "proxy loss", want: sandcovery.ErrOutcomeUnknown, unknown: true},
 		{name: "401 unauthorized", status: 401, code: "unauthorized", message: "bad key", want: sandcovery.ErrUnauthorized},
 		{name: "403 forbidden", status: 403, code: "forbidden", message: "not allowed", want: sandcovery.ErrForbidden},
-		{name: "409 conflict", status: 409, code: "conflict", message: "clash", want: sandcovery.ErrConflict},
+		{name: "409 unrecognized conflict is uncertain", status: 409, code: "conflict", message: "clash", want: sandcovery.ErrConflict, unknown: true},
 		{name: "422 unsupported", status: 422, code: "unsupported", message: "no fit", want: sandcovery.ErrUnsupported},
 		{name: "429 rate limited", status: 429, code: "rate_limited", message: "slow down", want: sandcovery.ErrRateLimited},
 		{name: "429 concurrency", status: 429, code: "concurrency_limit_reached", message: "full", want: sandcovery.ErrRateLimited},
 		{name: "400 invalid", status: 400, code: "invalid_request", message: "bad body", want: sandbox.ErrInvalid},
-		{name: "502 provider", status: 502, code: "provider_error", message: "provider failed", want: sandcovery.ErrProvider},
+		{name: "502 provider is unknown", status: 502, code: "provider_error", message: "provider failed", want: sandcovery.ErrProvider, unknown: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -479,10 +496,13 @@ func TestCreateErrors(t *testing.T) {
 			if id != "" {
 				t.Fatalf("id = %q, want empty", id)
 			}
-			if !errors.Is(err, tc.want) {
+			if tc.want != nil && !errors.Is(err, tc.want) {
 				t.Fatalf("err = %v, want %v", err, tc.want)
 			}
-			if tc.status == 503 && !errors.Is(err, sandcovery.ErrUnavailable) {
+			if errors.Is(err, sandcovery.ErrOutcomeUnknown) != tc.unknown {
+				t.Fatalf("err = %v, unknown outcome = %v, want %v", err, errors.Is(err, sandcovery.ErrOutcomeUnknown), tc.unknown)
+			}
+			if tc.code == "unavailable" && !errors.Is(err, sandcovery.ErrUnavailable) {
 				t.Fatalf("err = %v, want ErrUnavailable beside ErrOutcomeUnknown", err)
 			}
 			if !strings.Contains(err.Error(), tc.code) {
@@ -493,6 +513,41 @@ func TestCreateErrors(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("proxy timeouts without an API error code are recoverable unknown", func(t *testing.T) {
+		for _, status := range []int{502, 504, 520, 524} {
+			t.Run(strconv.Itoa(status), func(t *testing.T) {
+				srv, log := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, "<html>upstream timeout</html>")
+				})
+				provider := providerFor(t, srv)
+				id, err := provider.Create(context.Background(), sandbox.CreateSpec{IdempotencyKey: "gateway-recovery"})
+				if id != "" || !errors.Is(err, sandcovery.ErrOutcomeUnknown) {
+					t.Fatalf("Create = %q, %v, want empty id and ErrOutcomeUnknown", id, err)
+				}
+				if log.count() != 1 {
+					t.Fatalf("requests = %d, want one", log.count())
+				}
+			})
+		}
+	})
+
+	t.Run("conflict reports a provider credential reason", func(t *testing.T) {
+		srv, _ := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error":"conflict","message":"credential required","reason":"no_provider_credential"}`)
+		})
+		provider := providerFor(t, srv)
+		id, err := provider.Create(context.Background(), sandbox.CreateSpec{})
+		if id != "" || !errors.Is(err, sandcovery.ErrConflict) {
+			t.Fatalf("Create = %q, %v, want ErrConflict", id, err)
+		}
+		if !strings.Contains(err.Error(), "no_provider_credential") {
+			t.Fatalf("err = %q, want the provider credential reason", err)
+		}
+	})
 
 	t.Run("malformed error JSON still maps by status", func(t *testing.T) {
 		srv, log := newServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -511,7 +566,85 @@ func TestCreateErrors(t *testing.T) {
 	})
 }
 
+func TestCreateCodeClassification(t *testing.T) {
+	// The structured code is the operation's failure reason, not the HTTP
+	// status a proxy gave it. Documented terminal failures remain final even
+	// if a proxy uses an unusual 503 status for them.
+	terminal := []struct {
+		code string
+		want error
+	}{
+		{"invalid_request", sandbox.ErrInvalid},
+		{"unauthorized", sandcovery.ErrUnauthorized},
+		{"insufficient_credit", sandcovery.ErrInsufficientCredit},
+		{"spend_limit_reached", sandcovery.ErrSpendLimitReached},
+		{"forbidden", sandcovery.ErrForbidden},
+		{"not_found", sandbox.ErrNotFound},
+		{"body_too_large", sandbox.ErrTooLarge},
+		{"unsupported", sandcovery.ErrUnsupported},
+		{"rate_limited", sandcovery.ErrRateLimited},
+		{"concurrency_limit_reached", sandcovery.ErrRateLimited},
+		{"no_provider_available", sandcovery.ErrUnavailable},
+		{"role_grant_unconfigured", sandcovery.ErrUnavailable},
+	}
+	for _, tt := range terminal {
+		t.Run(tt.code, func(t *testing.T) {
+			srv, _ := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+				writeAPIError(w, http.StatusServiceUnavailable, tt.code, "terminal failure")
+			})
+			p := providerFor(t, srv)
+			_, err := p.Create(context.Background(), sandbox.CreateSpec{})
+			if !errors.Is(err, tt.want) || errors.Is(err, sandcovery.ErrOutcomeUnknown) {
+				t.Fatalf("error = %v, want final %v", err, tt.want)
+			}
+		})
+	}
+
+	uncertain := []struct {
+		name   string
+		status int
+		code   string
+	}{
+		{"internal at atypical status", 400, "internal"},
+		{"unavailable at atypical status", 400, "unavailable"},
+		{"timeout", http.StatusRequestTimeout, "internal"},
+		{"unrecognized", 400, "deployment_tearing_down"},
+		{"gateway", http.StatusBadGateway, ""},
+		{"provider", 500, "provider_error"},
+		{"conflict without idempotency reason", 500, "conflict"},
+	}
+	for _, tt := range uncertain {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, _ := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+				writeAPIError(w, tt.status, tt.code, "uncertain failure")
+			})
+			p := providerFor(t, srv)
+			_, err := p.Create(context.Background(), sandbox.CreateSpec{})
+			if !errors.Is(err, sandcovery.ErrOutcomeUnknown) {
+				t.Fatalf("error = %v, want unknown outcome", err)
+			}
+		})
+	}
+}
+
 func TestCreateTransportAndContext(t *testing.T) {
+	t.Run("already canceled context does not send or claim an outcome", func(t *testing.T) {
+		var calls int
+		srv, _ := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+			calls++
+		})
+		p := providerFor(t, srv)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := p.Create(ctx, sandbox.CreateSpec{})
+		if !errors.Is(err, context.Canceled) || errors.Is(err, sandcovery.ErrOutcomeUnknown) {
+			t.Fatalf("error = %v, want only the preexisting context error", err)
+		}
+		if calls != 0 {
+			t.Fatalf("transport received %d calls, want none", calls)
+		}
+	})
+
 	t.Run("transport failure wraps outcome unknown once", func(t *testing.T) {
 		transport := &failingTransport{}
 		provider := mustNew(t, sandcovery.Config{
@@ -573,22 +706,41 @@ func TestCreateTransportAndContext(t *testing.T) {
 		}
 	})
 
-	t.Run("cancelled context wraps the context error", func(t *testing.T) {
-		srv, log := newServer(t, func(w http.ResponseWriter, r *http.Request) {
-			writeSandbox(w, http.StatusCreated, "sbx_never", "creating")
-		})
+	t.Run("cancellation after allocation is recoverable unknown", func(t *testing.T) {
+		allocated := make(chan struct{})
+		holdReply := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(holdReply) }) }
+		defer release()
+
+		service := &idempotentCreateService{
+			records:        map[string]fakeCreateRecord{},
+			firstAllocated: allocated,
+			holdFirstReply: holdReply,
+		}
+		srv := httptest.NewServer(service)
+		t.Cleanup(srv.Close)
 		provider := providerFor(t, srv)
+		spec := sandbox.CreateSpec{TTL: time.Minute, IdempotencyKey: "cancelled-create"}
 		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		id, err := provider.Create(ctx, sandbox.CreateSpec{})
-		if id != "" {
-			t.Fatalf("id = %q, want empty", id)
+		defer cancel()
+		go func() {
+			<-allocated
+			cancel()
+		}()
+
+		id, err := provider.Create(ctx, spec)
+		if id != "" || !errors.Is(err, context.Canceled) || !errors.Is(err, sandcovery.ErrOutcomeUnknown) {
+			t.Fatalf("Create = %q, %v, want context.Canceled joined with ErrOutcomeUnknown", id, err)
 		}
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("err = %v, want context.Canceled", err)
+		release()
+		id, err = provider.Create(context.Background(), spec)
+		if err != nil || id != "sbx_idempotent1" {
+			t.Fatalf("recovery Create = %q, %v, want original allocation", id, err)
 		}
-		if log.count() != 0 {
-			t.Fatalf("requests = %d, want zero for a dead context", log.count())
+		allocations, calls := service.snapshot()
+		if allocations != 1 || len(calls) != 2 {
+			t.Fatalf("allocations = %d, requests = %d, want one allocation and two one-shot attempts", allocations, len(calls))
 		}
 	})
 }

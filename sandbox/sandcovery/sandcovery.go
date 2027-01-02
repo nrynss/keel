@@ -1,16 +1,23 @@
 // Package sandcovery implements sandbox.Provider over the Sandcovery REST API.
 //
 // A new idempotency key allocates one sandbox. Repeating a key with the
-// same body recovers its sandbox; inspect, destroy, file transfer, and exec
-// map onto the matching REST operations.
+// same body returns the original stored outcome: its sandbox id or its
+// error. A failed create that allocated nothing can instead try again.
+// Inspect a recovered id before using it; it may already be destroyed or
+// failed. Inspect, destroy, file transfer, and exec map onto the matching
+// REST operations.
 // The provider speaks POSIX shells only.
 // It single-quotes each argv element before it joins them into one command string.
 //
 // It never repeats a create or exec request inside this package.
 // An empty CreateSpec.IdempotencyKey generates a fresh key for each Create.
 // A caller-supplied key makes a repeated Create after an uncertain outcome
-// return the same sandbox instead, including one that is already destroyed.
-// Reusing that key with a different create body reports ErrConflict.
+// return the same stored outcome instead, including an already destroyed
+// sandbox. Calls using one key must be sequential, with the same spec, API
+// key, and provider slug: overlapping attempts can let two callers use or
+// destroy the same environment. Reusing a key with a different create body
+// is one cause of ErrConflict; a missing provider credential is another,
+// named by the error's reason.
 // A lost exec reply also leaves the outcome unknown.
 // The caller checks side effects through files or other records before it decides whether a repeat is safe.
 //
@@ -64,7 +71,13 @@ var ErrSpendLimitReached = errors.New("sandcovery: spend limit reached")
 // ErrProvider reports a 502 answer or a malformed service answer.
 var ErrProvider = errors.New("sandcovery: provider error")
 
-// ErrOutcomeUnknown reports a create or exec whose outcome a lost reply hides.
+// ErrOutcomeUnknown reports a create, exec, or other write whose outcome a
+// lost or uncertain reply hides. A create can wrap a context error when
+// cancellation or a deadline interrupts an in-flight request, but returns
+// only the context error when that context was already finished before
+// sending. A recognizable service error inside an unknown Create error still
+// describes the last known reply, not an outcome the caller may treat as
+// final.
 var ErrOutcomeUnknown = errors.New("sandcovery: outcome unknown")
 
 // defaultBaseURL is the Sandcovery v1 API root.
@@ -183,6 +196,7 @@ type sandboxResponse struct {
 type apiErrorBody struct {
 	Error   string `json:"error"`
 	Message string `json:"message"`
+	Reason  string `json:"reason"`
 }
 
 // execRequestBody is the JSON body one exec call sends.
@@ -208,15 +222,28 @@ type execEvent struct {
 // Create refuses a rounded TTL outside 60 to 86400 seconds.
 // Create refuses a negative TTL with sandbox.ErrInvalid.
 // It sends slug only when Config.Slug is set.
-// It refuses an idempotency key carrying a control character or surrounding
-// whitespace with sandbox.ErrInvalid. An empty key generates a fresh one; a
-// set key is sent as supplied. A caller that persists it before Create may repeat the same
-// spec after ErrOutcomeUnknown and recover the same sandbox id, even after
-// that sandbox is destroyed. Reusing a key with a different create body
-// reports ErrConflict.
-// It makes exactly one HTTP request and never retries it.
-// A transport failure or a 500 or 503 answer wraps ErrOutcomeUnknown.
-// A context ending wraps the context error instead.
+// A caller-supplied idempotency key is sent as supplied, without trimming or
+// normalization. This provider accepts one through 255 bytes of printable
+// non-whitespace ASCII, from '!' through '~'; other values fail with
+// sandbox.ErrInvalid before any request.
+// Empty generates a fresh key. Persist a supplied key, the spec, the API key,
+// and the slug before Create. Repeat only after all calls under that key end,
+// with all those values unchanged. Overlapping calls let two callers use or
+// destroy the same environment.
+//
+// Create makes exactly one HTTP request and never retries it. A transport
+// failure, an in-flight context cancellation or deadline, or an uncertain
+// status wraps ErrOutcomeUnknown and any underlying context or sentinel.
+// A context already finished before sending returns its context error alone.
+// Generic internal, unavailable, and unrecognized codes describe an unknown
+// outcome. Generic conflict and provider-error codes do too: only a structured
+// idempotency-key reuse and Sandcovery's other documented terminal codes,
+// regardless of HTTP status, show that the service definitively answered.
+// A repeat can return the original stored error, or an id for a destroyed or
+// failed sandbox; Inspect reconciles the id before use. If no sandbox was
+// allocated, the service can attempt the original creation again instead.
+// A changed body is one cause of ErrConflict. Other conflicts, such as a
+// missing provider credential, include the service's reason in the error.
 func (p *Provider) Create(ctx context.Context, spec sandbox.CreateSpec) (string, error) {
 	if err := p.ready("create"); err != nil {
 		return "", err
@@ -226,12 +253,12 @@ func (p *Provider) Create(ctx context.Context, spec sandbox.CreateSpec) (string,
 		return "", fmt.Errorf("sandcovery: create: %w: TTL must not be negative", sandbox.ErrInvalid)
 	}
 	for _, r := range spec.IdempotencyKey {
-		if r < 0x20 || r == 0x7f {
-			return "", fmt.Errorf("sandcovery: create: %w: idempotency key carries a control character", sandbox.ErrInvalid)
+		if r < 0x21 || r > 0x7e {
+			return "", fmt.Errorf("sandcovery: create: %w: idempotency key must carry only printable non-whitespace ASCII", sandbox.ErrInvalid)
 		}
 	}
-	if spec.IdempotencyKey != strings.TrimSpace(spec.IdempotencyKey) {
-		return "", fmt.Errorf("sandcovery: create: %w: idempotency key carries surrounding whitespace", sandbox.ErrInvalid)
+	if len(spec.IdempotencyKey) > 255 {
+		return "", fmt.Errorf("sandcovery: create: %w: idempotency key exceeds 255 bytes", sandbox.ErrInvalid)
 	}
 	body := createRequest{}
 	if spec.TTL > 0 {
@@ -267,20 +294,23 @@ func (p *Provider) Create(ctx context.Context, spec sandbox.CreateSpec) (string,
 	// leaving this call unable to report the original outcome. Only the
 	// caller may retry, with the persisted key and an unchanged spec.
 	req.GetBody = nil
+	// Do not invent an unknown allocation for a context that was already
+	// finished before this request could be sent.
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("sandcovery: create: %w", err)
+	}
 	resp, err := p.client.Do(req)
 	if err != nil {
 		if cerr := contextError(ctx, err); cerr != nil {
-			return "", fmt.Errorf("sandcovery: create: %w", cerr)
+			// Do returned no readable response. A timeout or cancellation
+			// does not prove the service never allocated the sandbox.
+			return "", fmt.Errorf("sandcovery: create: %w: %w", ErrOutcomeUnknown, cerr)
 		}
 		return "", fmt.Errorf("sandcovery: create: %w: %w", ErrOutcomeUnknown, err)
 	}
 	defer resp.Body.Close() // best effort, the answer is fully handled either way
-	if resp.StatusCode == http.StatusInternalServerError || resp.StatusCode == http.StatusServiceUnavailable {
-		statusErr := p.statusError("create", resp)
-		return "", fmt.Errorf("sandcovery: create: %w: %w", ErrOutcomeUnknown, statusErr)
-	}
 	if !isSuccess(resp.StatusCode) {
-		return "", p.statusError("create", resp)
+		return "", p.createStatusError(resp)
 	}
 	var out sandboxResponse
 	if err := readJSONBody(resp.Body, &out); err != nil {
@@ -662,23 +692,108 @@ func (p *Provider) newRequest(ctx context.Context, method, rawURL string, body i
 
 // statusError reads one bounded error answer and maps it to its sentinel.
 func (p *Provider) statusError(op string, resp *http.Response) error {
-	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBytes))
+	return p.apiStatusError(op, resp.StatusCode, readAPIErrorBody(resp.Body))
+}
+
+// createStatusError uses a recognizable API code ahead of its status. Capacity
+// and configuration errors mean no allocation; internal, unavailable, and
+// unrecognized errors have no outcome evidence. Service wording or an unusual
+// response status must not turn a terminal answer into an uncertain one.
+func (p *Provider) createStatusError(resp *http.Response) error {
+	status, body := resp.StatusCode, readAPIErrorBody(resp.Body)
+	code := body.Error
+	// Recognize the specific key conflict by either the structured reason or
+	// the documented legacy message. Other conflicts need not name this key.
+	if code == "conflict" && (body.Reason == "idempotency_key_reuse" ||
+		strings.Contains(body.Message, "idempotency key reused with a different body")) {
+		return p.createFinalStatusError(status, body)
+	}
+	switch code {
+	case "no_provider_available", "role_grant_unconfigured",
+		"invalid_request", "unauthorized", "insufficient_credit",
+		"spend_limit_reached", "forbidden", "not_found",
+		"body_too_large", "unsupported", "rate_limited", "concurrency_limit_reached":
+		return p.createFinalStatusError(status, body)
+	case "internal", "unavailable", "conflict", "provider_error":
+		// These codes alone cannot prove that no allocation happened.
+		return p.createUnknownStatusError(status, body)
+	}
+	if status == http.StatusRequestTimeout || status >= 500 {
+		return p.createUnknownStatusError(status, body)
+	}
+	if knownAPICode(code) {
+		return p.createFinalStatusError(status, body)
+	}
+	return p.createUnknownStatusError(status, body)
+}
+
+// createFinalStatusError returns a create error that positively rules out an
+// allocation. A documented code beats the status's fallback sentinel.
+func (p *Provider) createFinalStatusError(status int, body apiErrorBody) error {
+	sentinel := sentinelForCode(body.Error)
+	if sentinel == nil {
+		sentinel = sentinelForStatus(status, body.Error)
+	}
+	if sentinel == nil {
+		return fmt.Errorf("sandcovery: create: %s", p.apiErrorDetail(status, body))
+	}
+	return fmt.Errorf("sandcovery: create: %w: %s", sentinel, p.apiErrorDetail(status, body))
+}
+
+// createUnknownStatusError preserves the status sentinel inside the
+// ErrOutcomeUnknown a create lacking reliable allocation evidence returns.
+func (p *Provider) createUnknownStatusError(status int, body apiErrorBody) error {
+	sentinel := sentinelForStatus(status, body.Error)
+	if sentinel == nil {
+		return fmt.Errorf("sandcovery: create: %w: %s", ErrOutcomeUnknown, p.apiErrorDetail(status, body))
+	}
+	return fmt.Errorf("sandcovery: create: %w: %w: %s", ErrOutcomeUnknown, sentinel, p.apiErrorDetail(status, body))
+}
+
+// readAPIErrorBody decodes one bounded service error, tolerating bad JSON.
+func readAPIErrorBody(body io.Reader) apiErrorBody {
+	raw, readErr := io.ReadAll(io.LimitReader(body, maxErrorBytes))
 	var apiErr apiErrorBody
 	if readErr == nil && len(raw) > 0 {
 		if err := json.Unmarshal(raw, &apiErr); err != nil {
-			apiErr = apiErrorBody{}
+			return apiErrorBody{}
 		}
 	}
-	code := truncateText(p.scrub(apiErr.Error), 128)
-	message := truncateText(p.scrub(apiErr.Message), 256)
-	detail := fmt.Sprintf("status %d code %q message %q", resp.StatusCode, code, message)
-	if sentinel := sentinelForStatus(resp.StatusCode, apiErr.Error); sentinel != nil {
+	return apiErr
+}
+
+// apiStatusError maps an already decoded service error without reading it.
+func (p *Provider) apiStatusError(op string, status int, apiErr apiErrorBody) error {
+	detail := p.apiErrorDetail(status, apiErr)
+	if sentinel := sentinelForStatus(status, apiErr.Error); sentinel != nil {
 		return fmt.Errorf("sandcovery: %s: %w: %s", op, sentinel, detail)
 	}
 	return fmt.Errorf("sandcovery: %s: %s", op, detail)
 }
 
-// sentinelForStatus names the sentinel one status or code maps to.
+// apiErrorDetail names the bounded, scrubbed service error fields.
+func (p *Provider) apiErrorDetail(status int, apiErr apiErrorBody) string {
+	code := truncateText(p.scrub(apiErr.Error), 128)
+	message := truncateText(p.scrub(apiErr.Message), 256)
+	detail := fmt.Sprintf("status %d code %q message %q", status, code, message)
+	if apiErr.Reason != "" {
+		detail += fmt.Sprintf(" reason %q", truncateText(p.scrub(apiErr.Reason), 128))
+	}
+	return detail
+}
+
+// knownAPICode identifies the documented Sandcovery API error codes.
+func knownAPICode(code string) bool {
+	switch code {
+	case "internal", "invalid_request", "unauthorized", "insufficient_credit",
+		"spend_limit_reached", "forbidden", "not_found", "conflict",
+		"body_too_large", "unsupported", "rate_limited", "concurrency_limit_reached",
+		"provider_error", "unavailable", "no_provider_available", "role_grant_unconfigured":
+		return true
+	}
+	return false
+}
+
 func sentinelForStatus(status int, code string) error {
 	switch status {
 	case http.StatusPaymentRequired:
@@ -707,6 +822,11 @@ func sentinelForStatus(status int, code string) error {
 	case http.StatusServiceUnavailable:
 		return ErrUnavailable
 	}
+	return sentinelForCode(code)
+}
+
+// sentinelForCode names the sentinel one service error code maps to.
+func sentinelForCode(code string) error {
 	switch code {
 	case "insufficient_credit":
 		return ErrInsufficientCredit
@@ -730,7 +850,7 @@ func sentinelForStatus(status int, code string) error {
 		return ErrRateLimited
 	case "provider_error":
 		return ErrProvider
-	case "unavailable":
+	case "unavailable", "no_provider_available", "role_grant_unconfigured":
 		return ErrUnavailable
 	}
 	return nil

@@ -90,8 +90,9 @@ type CreateSpec struct {
 	// IdempotencyKey is an opaque caller key for providers that support
 	// idempotent creation. Empty lets the provider generate a fresh key.
 	// A caller that persists a key before Create may repeat the same spec
-	// after an unknown outcome without allocating a second environment,
-	// where that provider's Create contract guarantees identity reuse.
+	// after an unknown outcome, where that provider's Create contract
+	// guarantees identity reuse. Serialize calls sharing a key, and keep
+	// the provider configuration that scopes identity reuse unchanged.
 	// Providers without an idempotency mechanism ignore it.
 	IdempotencyKey string
 }
