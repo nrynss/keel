@@ -492,6 +492,8 @@ The sandbox id reaches `OnID` the moment the provider allocates it. Persist it t
 
 `sandbox/sandcovery` implements that provider over the Sandcovery REST API. It POSIX single-quotes each argv element into one shell command string. It never repeats a create or exec request inside the provider, so a lost reply stays unknown until the caller reconciles it.
 
+For a direct Sandcovery `Create`, generate and persist `CreateSpec.IdempotencyKey` before making the call. A repeat of the same spec after `ErrOutcomeUnknown` then recovers the original sandbox id, even when that sandbox is already destroyed, instead of risking a second environment. Reusing the key with a different create body reports `sandcovery.ErrConflict`. An empty key preserves the default: a fresh key per call. Retrying remains the caller's decision.
+
 ### Run the workload in a local micro VM
 
 `sandbox/boxlite` implements the same provider over the embedded [BoxLite](https://github.com/boxlite-ai/boxlite) runtime. Each run gets its own virtual machine on this host. It needs no account, no daemon and no root.

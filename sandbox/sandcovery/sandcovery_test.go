@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -291,13 +292,18 @@ func TestCreateSuccessAndTTL(t *testing.T) {
 	}
 
 	refusals := []struct {
-		name string
-		ttl  time.Duration
+		name           string
+		ttl            time.Duration
+		idempotencyKey string
 	}{
 		{name: "30 seconds refuses", ttl: 30 * time.Second},
 		{name: "25 hours refuses", ttl: 25 * time.Hour},
 		{name: "1500 milliseconds rounds below the minimum", ttl: 1500 * time.Millisecond},
 		{name: "negative refuses", ttl: -time.Second},
+		{name: "idempotency key with newline refuses", idempotencyKey: "run-123\nInjected: yes"},
+		{name: "idempotency key with NUL refuses", idempotencyKey: "run-123\x00"},
+		{name: "idempotency key with surrounding spaces refuses", idempotencyKey: " run-123 "},
+		{name: "whitespace-only idempotency key refuses", idempotencyKey: "   "},
 	}
 	for _, tc := range refusals {
 		t.Run(tc.name, func(t *testing.T) {
@@ -305,7 +311,7 @@ func TestCreateSuccessAndTTL(t *testing.T) {
 				writeSandbox(w, http.StatusCreated, "sbx_never", "creating")
 			})
 			provider := providerFor(t, srv)
-			id, err := provider.Create(context.Background(), sandbox.CreateSpec{TTL: tc.ttl})
+			id, err := provider.Create(context.Background(), sandbox.CreateSpec{TTL: tc.ttl, IdempotencyKey: tc.idempotencyKey})
 			if id != "" {
 				t.Fatalf("id = %q, want empty", id)
 			}
@@ -319,6 +325,131 @@ func TestCreateSuccessAndTTL(t *testing.T) {
 	}
 }
 
+// idempotentCreateService models the provider's keyed create behavior. It
+// counts allocations by distinct key, recovers a record only when its body
+// matches, and can lose the first response after committing its allocation.
+type idempotentCreateService struct {
+	mu             sync.Mutex
+	loseFirstReply bool
+	records        map[string]fakeCreateRecord
+	calls          []recordedRequest
+	allocations    int
+}
+
+type fakeCreateRecord struct {
+	body []byte
+	id   string
+}
+
+func newIdempotentCreateServer(t *testing.T, loseFirstReply bool) (*httptest.Server, *idempotentCreateService) {
+	t.Helper()
+	service := &idempotentCreateService{loseFirstReply: loseFirstReply, records: map[string]fakeCreateRecord{}}
+	srv := httptest.NewServer(service)
+	t.Cleanup(srv.Close)
+	return srv, service
+}
+
+func (s *idempotentCreateService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "read body")
+		return
+	}
+	key := r.Header.Get("Idempotency-Key")
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, recordedRequest{Idempotency: key, Body: body})
+	record, exists := s.records[key]
+	call := len(s.calls)
+	if !exists {
+		s.allocations++
+		record = fakeCreateRecord{body: body, id: fmt.Sprintf("sbx_idempotent%d", s.allocations)}
+		s.records[key] = record
+	} else if !bytes.Equal(body, record.body) {
+		writeAPIError(w, http.StatusConflict, "conflict", "idempotency key reused with a different body")
+		return
+	}
+	if s.loseFirstReply && call == 1 {
+		writeAPIError(w, http.StatusServiceUnavailable, "unavailable", "reply lost")
+		return
+	}
+	status := http.StatusCreated
+	sandboxStatus := "creating"
+	if exists {
+		status = http.StatusOK
+		sandboxStatus = "destroyed"
+	}
+	writeSandbox(w, status, record.id, sandboxStatus)
+}
+
+func (s *idempotentCreateService) snapshot() (int, []recordedRequest) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.allocations, append([]recordedRequest(nil), s.calls...)
+}
+
+func TestCreateIdempotencyKeyRecovery(t *testing.T) {
+	t.Run("repeat a lost reply returns the same sandbox", func(t *testing.T) {
+		const key = "run-123"
+		srv, service := newIdempotentCreateServer(t, true)
+		provider := providerFor(t, srv)
+		spec := sandbox.CreateSpec{TTL: time.Minute, IdempotencyKey: key}
+
+		id, err := provider.Create(context.Background(), spec)
+		if id != "" || !errors.Is(err, sandcovery.ErrOutcomeUnknown) {
+			t.Fatalf("first Create = %q, %v, want empty id and ErrOutcomeUnknown", id, err)
+		}
+		allocations, calls := service.snapshot()
+		if allocations != 1 || len(calls) != 1 {
+			t.Fatalf("allocations = %d, requests = %d, want one and no automatic retry", allocations, len(calls))
+		}
+
+		id, err = provider.Create(context.Background(), spec)
+		if err != nil || id != "sbx_idempotent1" {
+			t.Fatalf("second Create = %q, %v, want recovered id", id, err)
+		}
+		allocations, calls = service.snapshot()
+		if allocations != 1 || len(calls) != 2 {
+			t.Fatalf("allocations = %d, requests = %d, want the same sandbox on one explicit retry", allocations, len(calls))
+		}
+		if calls[0].Idempotency != key || calls[1].Idempotency != key {
+			t.Fatalf("keys = %q then %q, want %q both times", calls[0].Idempotency, calls[1].Idempotency, key)
+		}
+		if !bytes.Equal(calls[0].Body, calls[1].Body) {
+			t.Fatalf("create bodies differ: %s then %s", calls[0].Body, calls[1].Body)
+		}
+	})
+
+	t.Run("repeat with a changed body reports conflict", func(t *testing.T) {
+		const key = "run-456"
+		srv, service := newIdempotentCreateServer(t, false)
+		provider := providerFor(t, srv)
+
+		id, err := provider.Create(context.Background(), sandbox.CreateSpec{TTL: time.Minute, IdempotencyKey: key})
+		if err != nil || id != "sbx_idempotent1" {
+			t.Fatalf("first Create = %q, %v, want original id", id, err)
+		}
+		id, err = provider.Create(context.Background(), sandbox.CreateSpec{TTL: 2 * time.Minute, IdempotencyKey: key})
+		if id != "" || !errors.Is(err, sandcovery.ErrConflict) {
+			t.Fatalf("second Create = %q, %v, want ErrConflict", id, err)
+		}
+		if errors.Is(err, sandcovery.ErrOutcomeUnknown) {
+			t.Fatalf("err = %v, want no ErrOutcomeUnknown beside the conflict", err)
+		}
+		allocations, calls := service.snapshot()
+		if allocations != 1 || len(calls) != 2 {
+			t.Fatalf("allocations = %d, requests = %d, want one and two", allocations, len(calls))
+		}
+		if calls[0].Idempotency != key || calls[1].Idempotency != key {
+			t.Fatalf("keys = %q then %q, want %q both times", calls[0].Idempotency, calls[1].Idempotency, key)
+		}
+		if bytes.Equal(calls[0].Body, calls[1].Body) {
+			t.Fatalf("create bodies unexpectedly match: %s", calls[0].Body)
+		}
+	})
+}
+
 func TestCreateErrors(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -328,6 +459,7 @@ func TestCreateErrors(t *testing.T) {
 		want    error
 	}{
 		{name: "503 wraps outcome unknown and unavailable", status: 503, code: "unavailable", message: "cut off", want: sandcovery.ErrOutcomeUnknown},
+		{name: "500 internal wraps outcome unknown", status: 500, code: "internal", message: "lost internally", want: sandcovery.ErrOutcomeUnknown},
 		{name: "401 unauthorized", status: 401, code: "unauthorized", message: "bad key", want: sandcovery.ErrUnauthorized},
 		{name: "403 forbidden", status: 403, code: "forbidden", message: "not allowed", want: sandcovery.ErrForbidden},
 		{name: "409 conflict", status: 409, code: "conflict", message: "clash", want: sandcovery.ErrConflict},
@@ -399,6 +531,45 @@ func TestCreateTransportAndContext(t *testing.T) {
 		}
 		if got := transport.calls.Load(); got != 1 {
 			t.Fatalf("attempts = %d, want exactly one", got)
+		}
+	})
+
+	t.Run("lost reply on a reused connection is not replayed", func(t *testing.T) {
+		transport := http.DefaultTransport.(*http.Transport)
+		transport.CloseIdleConnections()
+		t.Cleanup(transport.CloseIdleConnections)
+
+		var attempts atomic.Int32
+		srv, log := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/warm" {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			if attempts.Add(1) == 1 {
+				panic(http.ErrAbortHandler)
+			}
+			writeSandbox(w, http.StatusOK, "sbx_unexpected_retry", "creating")
+		})
+		provider := mustNew(t, sandcovery.Config{APIKey: testAPIKey, BaseURL: srv.URL + "/api/v1", HTTPClient: &http.Client{}})
+		warm, err := http.Get(srv.URL + "/warm")
+		if err != nil {
+			t.Fatalf("warm connection: %v", err)
+		}
+		_, copyErr := io.Copy(io.Discard, warm.Body)
+		closeErr := warm.Body.Close()
+		if copyErr != nil || closeErr != nil {
+			t.Fatalf("drain warm response: copy %v, close %v", copyErr, closeErr)
+		}
+
+		id, err := provider.Create(context.Background(), sandbox.CreateSpec{IdempotencyKey: "run-no-replay"})
+		if id != "" || !errors.Is(err, sandcovery.ErrOutcomeUnknown) {
+			t.Fatalf("Create = %q, %v, want empty id and ErrOutcomeUnknown", id, err)
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("create requests = %d, want one with no transport replay", got)
+		}
+		if log.count() != 2 {
+			t.Fatalf("requests = %d, want warm plus one create", log.count())
 		}
 	})
 

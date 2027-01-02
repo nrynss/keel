@@ -1,12 +1,16 @@
 // Package sandcovery implements sandbox.Provider over the Sandcovery REST API.
 //
-// It allocates one sandbox per Create call and maps inspect, destroy, file transfer, and exec onto the matching REST operations.
+// A new idempotency key allocates one sandbox. Repeating a key with the
+// same body recovers its sandbox; inspect, destroy, file transfer, and exec
+// map onto the matching REST operations.
 // The provider speaks POSIX shells only.
 // It single-quotes each argv element before it joins them into one command string.
 //
 // It never repeats a create or exec request inside this package.
-// A lost create reply leaves the outcome unknown, because a fresh idempotency key guards each Create call.
-// The caller reconciles that case by listing account sandboxes at the provider and destroying any orphan by its id.
+// An empty CreateSpec.IdempotencyKey generates a fresh key for each Create.
+// A caller-supplied key makes a repeated Create after an uncertain outcome
+// return the same sandbox instead, including one that is already destroyed.
+// Reusing that key with a different create body reports ErrConflict.
 // A lost exec reply also leaves the outcome unknown.
 // The caller checks side effects through files or other records before it decides whether a repeat is safe.
 //
@@ -204,9 +208,14 @@ type execEvent struct {
 // Create refuses a rounded TTL outside 60 to 86400 seconds.
 // Create refuses a negative TTL with sandbox.ErrInvalid.
 // It sends slug only when Config.Slug is set.
-// It guards the request with one fresh idempotency key.
+// It refuses an idempotency key carrying a control character or surrounding
+// whitespace with sandbox.ErrInvalid. An empty key generates a fresh one; a
+// set key is sent as supplied. A caller that persists it before Create may repeat the same
+// spec after ErrOutcomeUnknown and recover the same sandbox id, even after
+// that sandbox is destroyed. Reusing a key with a different create body
+// reports ErrConflict.
 // It makes exactly one HTTP request and never retries it.
-// A transport failure or a 503 answer wraps ErrOutcomeUnknown.
+// A transport failure or a 500 or 503 answer wraps ErrOutcomeUnknown.
 // A context ending wraps the context error instead.
 func (p *Provider) Create(ctx context.Context, spec sandbox.CreateSpec) (string, error) {
 	if err := p.ready("create"); err != nil {
@@ -215,6 +224,14 @@ func (p *Provider) Create(ctx context.Context, spec sandbox.CreateSpec) (string,
 	ctx = requestContext(ctx)
 	if spec.TTL < 0 {
 		return "", fmt.Errorf("sandcovery: create: %w: TTL must not be negative", sandbox.ErrInvalid)
+	}
+	for _, r := range spec.IdempotencyKey {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("sandcovery: create: %w: idempotency key carries a control character", sandbox.ErrInvalid)
+		}
+	}
+	if spec.IdempotencyKey != strings.TrimSpace(spec.IdempotencyKey) {
+		return "", fmt.Errorf("sandcovery: create: %w: idempotency key carries surrounding whitespace", sandbox.ErrInvalid)
 	}
 	body := createRequest{}
 	if spec.TTL > 0 {
@@ -232,9 +249,12 @@ func (p *Provider) Create(ctx context.Context, spec sandbox.CreateSpec) (string,
 	if err != nil {
 		return "", fmt.Errorf("sandcovery: create: marshal request: %w", err)
 	}
-	key, err := id.New()
-	if err != nil {
-		return "", fmt.Errorf("sandcovery: create: generate idempotency key: %w", err)
+	key := spec.IdempotencyKey
+	if key == "" {
+		key, err = id.New()
+		if err != nil {
+			return "", fmt.Errorf("sandcovery: create: generate idempotency key: %w", err)
+		}
 	}
 	req, err := p.newRequest(ctx, http.MethodPost, p.baseURL+"/sandboxes", bytes.NewReader(payload))
 	if err != nil {
@@ -242,6 +262,11 @@ func (p *Provider) Create(ctx context.Context, spec sandbox.CreateSpec) (string,
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Idempotency-Key", key)
+	// A bytes.Reader gives NewRequest a GetBody function. Go's transport can
+	// use it to replay a POST on a reused connection after a broken write,
+	// leaving this call unable to report the original outcome. Only the
+	// caller may retry, with the persisted key and an unchanged spec.
+	req.GetBody = nil
 	resp, err := p.client.Do(req)
 	if err != nil {
 		if cerr := contextError(ctx, err); cerr != nil {
@@ -250,7 +275,7 @@ func (p *Provider) Create(ctx context.Context, spec sandbox.CreateSpec) (string,
 		return "", fmt.Errorf("sandcovery: create: %w: %w", ErrOutcomeUnknown, err)
 	}
 	defer resp.Body.Close() // best effort, the answer is fully handled either way
-	if resp.StatusCode == http.StatusServiceUnavailable {
+	if resp.StatusCode == http.StatusInternalServerError || resp.StatusCode == http.StatusServiceUnavailable {
 		statusErr := p.statusError("create", resp)
 		return "", fmt.Errorf("sandcovery: create: %w: %w", ErrOutcomeUnknown, statusErr)
 	}

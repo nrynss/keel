@@ -86,6 +86,14 @@ type CreateSpec struct {
 	// provider for its own default. A set TTL must cover Config.Timeout
 	// plus Config.CleanupTimeout after defaults resolve.
 	TTL time.Duration
+
+	// IdempotencyKey is an opaque caller key for providers that support
+	// idempotent creation. Empty lets the provider generate a fresh key.
+	// A caller that persists a key before Create may repeat the same spec
+	// after an unknown outcome without allocating a second environment,
+	// where that provider's Create contract guarantees identity reuse.
+	// Providers without an idempotency mechanism ignore it.
+	IdempotencyKey string
 }
 
 // ExecRequest describes the one command a Provider runs.
